@@ -121,6 +121,20 @@ kind: Namespace
 metadata:
   name: hydra-ci-access
 ---
+# The namespace of a cluster CI deploys: applied here so that its Role below
+# can be, before the cluster's first deploy.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: default
+---
+# The namespace of a cluster CI deploys: applied here so that its Role below
+# can be, before the cluster's first deploy.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:

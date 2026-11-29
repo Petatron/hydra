@@ -120,6 +120,15 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: {{ .AccessNamespace }}
+{{- range .Namespaces }}
+---
+# The namespace of a cluster CI deploys: applied here so that its Role below
+# can be, before the cluster's first deploy.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Name }}
+{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount

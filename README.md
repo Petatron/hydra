@@ -498,15 +498,19 @@ hydra ci init --management clusters/mgmt/hydra.yaml \
 `init` does the setup. It stops at the first failure, and every step is safe to repeat:
 
 1. Renders the same manifest.
-2. Checks that the GitHub environment exists (`gh api`). It refuses before changing anything if
-   the environment is missing, or if the management kubeconfig does not reach the `--management`
-   cluster itself.
+2. Checks that the GitHub environment exists and has a branch policy (`gh api`). It refuses
+   before changing anything when:
+   - the environment is missing;
+   - any branch's workflow could read the secret (`--allow-any-branch` overrides this);
+   - the management cluster's file is not among `-f`;
+   - the management kubeconfig does not reach the `--management` cluster itself.
 3. Lists the objects and asks before applying them (`--yes` skips the prompt).
-4. Server-side applies them (`--force-conflicts` takes over a copy first applied with `kubectl`).
-5. Waits for the token, then proves with it that the API server enforces `hydra-ci-guard`. A new or
-   changed policy takes a moment to load, and on kind one real write passed in that moment. The
-   probe creates the management cluster's existing Cluster as the CI identity, so it writes
-   nothing either way.
+4. Server-side applies them one by one, exactly as listed: the policy, then each Namespace, then
+   the identity. `--force-conflicts` takes over a copy first applied with `kubectl`.
+5. Waits for the token, then proves with it that the API server enforces `hydra-ci-guard`. A new
+   policy takes a moment to load, and on kind one real write passed in that moment. The probe
+   creates, as the CI identity, a copy of the management cluster's live Cluster. The policy denies
+   it, or storage answers AlreadyExists, so nothing is written either way.
 6. Stores the identity's kubeconfig with `gh secret set`. The kubeconfig
    goes on `gh`'s stdin, so the token is never printed, written to disk, or passed as an argument.
    Its server is `https://<management endpoint>:6443` unless `--server` says how CI reaches the API.
@@ -516,8 +520,10 @@ hydra ci init --management clusters/mgmt/hydra.yaml \
    - the environment's branch policy, flagged loudly when there is none;
    - a proving pull request.
 
-Re-running `init` with an unchanged policy changes nothing. When the policy does change, the token
-already stored in GitHub is live during that load window, so do it when no deploy is running.
+Re-running `init` with an unchanged policy changes nothing. When it changes the policy, the old
+version denies the probe as well, so the probe proves that a guard is enforced, not that the new
+rules are yet. The token already in GitHub is live while the new rules load, so change the policy
+when no deploy is running.
 `--bastion` works here too. The token is long-lived: deleting `hydra-ci-access/hydra-ci-token`
 revokes it, and running `init` again issues and stores a new one.
 
@@ -538,7 +544,10 @@ follow-ups):
 - **Endpoints compare as written.** A DNS name and the address it resolves to are different to the
   policy.
 
-Give the management cluster a namespace of its own to narrow the first, second and third.
+`render` grants the management cluster's namespace only when that cluster is among `-f`, which
+`init` requires, since plan needs it. A repository that does not plan the management cluster can
+give it a namespace of its own and leave it out of `-f`. CI then holds no rights in that
+namespace, which closes the first two gaps there.
 
 ## Upgrade Kubernetes
 

@@ -181,8 +181,32 @@ func TestRenderPutsThePolicyFirst(t *testing.T) {
 			kinds = append(kinds, m["kind"].(string))
 		}
 	}
-	if len(kinds) < 3 || kinds[0] != "ValidatingAdmissionPolicy" || kinds[1] != "ValidatingAdmissionPolicyBinding" {
+	if len(kinds) < 4 || kinds[0] != "ValidatingAdmissionPolicy" || kinds[1] != "ValidatingAdmissionPolicyBinding" || kinds[2] != "Namespace" || kinds[3] != "Namespace" {
 		t.Errorf("order = %v", kinds)
+	}
+}
+
+// Left out of Clusters, the management cluster's namespace gets no rights,
+// unless another cluster lives there; and its namespace is checked anyway.
+func TestRenderGrantsTheManagementNamespaceOnlyWhenPlanned(t *testing.T) {
+	mg := mustParse(t, mgmtDoc)
+	out, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{workload(t, "wl1", "team-a", "")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	objs := objects(t, out)
+	if _, ok := objs["Role default/hydra-ci"]; ok {
+		t.Error("the management namespace must not be granted when mgmt is not planned")
+	}
+	ns := objs["ClusterRole /hydra-ci"]["rules"].([]any)[0].(map[string]any)["resourceNames"]
+	if !slices.Equal(ns.([]any), []any{"team-a"}) {
+		t.Errorf("namespaces = %v", ns)
+	}
+	for _, bad := range []string{"kube-system", AccessNamespace} {
+		reserved := mustParse(t, strings.Replace(mgmtDoc, "{name: mgmt}", "{name: mgmt, namespace: "+bad+"}", 1))
+		if _, err := Render(Input{Management: reserved, Clusters: []*config.ClusterConfig{workload(t, "wl1", "team-a", "")}}); err == nil || !strings.Contains(err.Error(), "never grants") {
+			t.Errorf("management in %s, left out of Clusters: want a refusal, got %v", bad, err)
+		}
 	}
 }
 

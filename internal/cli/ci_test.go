@@ -16,6 +16,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/clientcmd"
@@ -89,7 +90,9 @@ func withFakeGH(t *testing.T, g *fakeGH) {
 	}
 	origPoll, origGuard := tokenPoll, guardEnforced
 	tokenPoll = 10 * time.Millisecond
-	guardEnforced = func(context.Context, *target, []byte, *config.ClusterConfig, time.Duration) error { return nil }
+	guardEnforced = func(context.Context, *target, []byte, *config.ClusterConfig, time.Duration, io.Writer) error {
+		return nil
+	}
 	t.Cleanup(func() { ghRunner, tokenPoll, guardEnforced = orig, origPoll, origGuard })
 }
 
@@ -157,7 +160,7 @@ func TestCIInitServerOverrideAndMissingBranchPolicy(t *testing.T) {
 	withFakeManagement(t, capiCluster("default", "hydra-mgmt", "mgmt.example", 6443), tokenSecret(true))
 	g := &fakeGH{env: `{"deployment_branch_policy":null}`}
 	withFakeGH(t, g)
-	out, errOut, err := run(t, append(initArgs, "--yes", "--server", "https://mgmt.ci.example:6443")...)
+	out, errOut, err := run(t, append(initArgs, "--yes", "--allow-any-branch", "--server", "https://mgmt.ci.example:6443")...)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, errOut)
 	}
@@ -167,6 +170,64 @@ func TestCIInitServerOverrideAndMissingBranchPolicy(t *testing.T) {
 	}
 	if !strings.Contains(out, "NO BRANCH POLICY") {
 		t.Errorf("a missing branch policy must be called out:\n%s", out)
+	}
+}
+
+func TestCIInitRefusesAnEnvironmentAnyBranchCanUse(t *testing.T) {
+	for _, env := range []string{`{"deployment_branch_policy":null}`, `{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":false}}`} {
+		c := withFakeManagement(t, capiCluster("default", "hydra-mgmt", "mgmt.example", 6443), tokenSecret(true))
+		g := &fakeGH{env: env}
+		withFakeGH(t, g)
+		_, _, err := run(t, append(initArgs, "--yes")...)
+		if err == nil || !strings.Contains(err.Error(), "no branch policy") || !strings.Contains(err.Error(), "Nothing was applied") {
+			t.Fatalf("%s: got %v", env, err)
+		}
+		var vap admissionv1.ValidatingAdmissionPolicy
+		if err := c.Get(t.Context(), client.ObjectKey{Name: ciaccess.PolicyName}, &vap); err == nil {
+			t.Error("nothing may be applied")
+		}
+		if len(g.calls) != 1 {
+			t.Errorf("only the environment may be read: %v", g.calls)
+		}
+	}
+}
+
+func TestCIInitNeedsTheManagementClusterAmongTheFiles(t *testing.T) {
+	withFakeManagement(t, capiCluster("default", "hydra-mgmt", "mgmt.example", 6443), tokenSecret(true))
+	withFakeGH(t, &fakeGH{env: `{}`})
+	args := []string{"ci", "init", "--management", exMgmt, "-f", exWorkload,
+		"--management-kubeconfig", "/m.kubeconfig", "--repo", "org/gitops", "--env", "deploy", "--secret", "S", "--yes"}
+	if _, _, err := run(t, args...); err == nil || !strings.Contains(err.Error(), "with -f too") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// init applies exactly the listed objects, in order: the policy first, and
+// no Namespace the prompt did not show.
+func TestCIInitAppliesInTheListedOrder(t *testing.T) {
+	var applied []string
+	withFakeManagementInterceptor(t, interceptor.Funcs{
+		Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+			var m struct {
+				Kind     string `json:"kind"`
+				Metadata struct {
+					Name string `json:"name"`
+				} `json:"metadata"`
+			}
+			b, _ := json.Marshal(obj)
+			_ = json.Unmarshal(b, &m)
+			applied = append(applied, m.Kind+"/"+m.Metadata.Name)
+			return c.Apply(ctx, obj, opts...)
+		},
+	}, capiCluster("default", "hydra-mgmt", "mgmt.example", 6443), tokenSecret(true))
+	withFakeGH(t, &fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`})
+	if _, errOut, err := run(t, append(initArgs, "--yes")...); err != nil {
+		t.Fatalf("%v\n%s", err, errOut)
+	}
+	want := []string{"ValidatingAdmissionPolicy/hydra-ci-guard", "ValidatingAdmissionPolicyBinding/hydra-ci-guard",
+		"Namespace/hydra-ci-access", "Namespace/default", "Namespace/demo"}
+	if len(applied) < len(want) || strings.Join(applied[:len(want)], ",") != strings.Join(want, ",") {
+		t.Errorf("applied = %v", applied)
 	}
 }
 
@@ -184,20 +245,20 @@ func TestCIInitRefusesBeforeApplying(t *testing.T) {
 		},
 		"not the management cluster": {
 			seed: []client.Object{capiCluster("default", "hydra-mgmt", "10.9.9.9", 6443)},
-			gh:   fakeGH{env: `{}`}, extra: []string{"--yes"}, want: "is not that cluster",
+			gh:   fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`}, extra: []string{"--yes"}, want: "is not that cluster",
 		},
 		"no such cluster": {
-			gh: fakeGH{env: `{}`}, extra: []string{"--yes"}, want: "holds no Cluster default/hydra-mgmt",
+			gh: fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`}, extra: []string{"--yes"}, want: "holds no Cluster default/hydra-mgmt",
 		},
 		"not confirmed": {
 			seed: []client.Object{capiCluster("default", "hydra-mgmt", "mgmt.example", 6443)},
-			gh:   fakeGH{env: `{}`}, confirm: "no\n", want: "not confirmed",
+			gh:   fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`}, confirm: "no\n", want: "not confirmed",
 		},
 		"bad repo": {
-			gh: fakeGH{env: `{}`}, extra: []string{"--yes", "--repo", "justname"}, want: "owner/name",
+			gh: fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`}, extra: []string{"--yes", "--repo", "justname"}, want: "owner/name",
 		},
 		"http server": {
-			gh: fakeGH{env: `{}`}, extra: []string{"--yes", "--server", "http://x:6443"}, want: "https://",
+			gh: fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`}, extra: []string{"--yes", "--server", "http://x:6443"}, want: "https://",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -229,7 +290,7 @@ func TestCIInitWarnsAboutStaleRoles(t *testing.T) {
 	stale := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: "old-team", Name: ciaccess.ServiceAccount}}
 	unrelated := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: "old-team", Name: "someone-else"}}
 	c := withFakeManagement(t, capiCluster("default", "hydra-mgmt", "mgmt.example", 6443), tokenSecret(true), stale, unrelated)
-	withFakeGH(t, &fakeGH{env: `{}`})
+	withFakeGH(t, &fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`})
 	_, errOut, err := run(t, append(initArgs, "--yes")...)
 	if err != nil {
 		t.Fatal(err)
@@ -254,19 +315,19 @@ func TestCIInitExplainsAConflict(t *testing.T) {
 			return apierrors.NewConflict(schema.GroupResource{Resource: "validatingadmissionpolicies"}, "hydra-ci-guard", errors.New("conflict with kubectl-client-side-apply"))
 		},
 	}, capiCluster("default", "hydra-mgmt", "mgmt.example", 6443))
-	withFakeGH(t, &fakeGH{env: `{}`})
+	withFakeGH(t, &fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`})
 	_, _, err := run(t, append(initArgs, "--yes")...)
-	if err == nil || !strings.Contains(err.Error(), "earlier `kubectl apply`") || !strings.Contains(err.Error(), "applying ValidatingAdmissionPolicy /hydra-ci-guard") {
+	if err == nil || !strings.Contains(err.Error(), "earlier `kubectl apply`") || !strings.Contains(err.Error(), "applying ValidatingAdmissionPolicy hydra-ci-guard") {
 		t.Fatalf("got %v", err)
 	}
 }
 
 func TestCIInitStoresNothingUntilTheGuardIsEnforced(t *testing.T) {
 	withFakeManagement(t, capiCluster("default", "hydra-mgmt", "mgmt.example", 6443), tokenSecret(true))
-	g := &fakeGH{env: `{}`}
+	g := &fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`}
 	withFakeGH(t, g)
 	var gotToken string
-	guardEnforced = func(_ context.Context, _ *target, token []byte, _ *config.ClusterConfig, _ time.Duration) error {
+	guardEnforced = func(_ context.Context, _ *target, token []byte, _ *config.ClusterConfig, _ time.Duration, _ io.Writer) error {
 		gotToken = string(token)
 		return errors.New("hydra-ci-guard was not enforced")
 	}
@@ -287,36 +348,54 @@ func TestProbeGuard(t *testing.T) {
 	origPoll := tokenPoll
 	tokenPoll = 5 * time.Millisecond
 	t.Cleanup(func() { tokenPoll = origPoll })
-	mg, err := config.Load(exMgmt)
-	if err != nil {
-		t.Fatal(err)
+	live := capiCluster("default", "hydra-mgmt", "mgmt.example", 6443)
+	live.SetResourceVersion("42")
+	live.SetUID("u-1")
+	_ = unstructured.SetNestedField(live.Object, map[string]any{"phase": "Provisioned"}, "status")
+	probe := probeCopy(live)
+	if probe.GetResourceVersion() != "" || probe.GetUID() != "" || probe.Object["status"] != nil {
+		t.Fatalf("the copy must carry nothing the server owns: %v", probe.Object)
 	}
+	if h, _, _ := unstructured.NestedString(probe.Object, "spec", "controlPlaneEndpoint", "host"); h != "mgmt.example" || probe.GetLabels()["hydra.io/cluster"] != "hydra-mgmt" {
+		t.Fatalf("the copy must keep spec and labels, so the CRD schema and webhook accept it: %v", probe.Object)
+	}
+
 	denied := apierrors.NewInvalid(schema.GroupKind{Group: "cluster.x-k8s.io", Kind: "Cluster"}, "hydra-mgmt", nil)
 	denied.ErrStatus.Message = "ValidatingAdmissionPolicy 'hydra-ci-guard' with binding 'hydra-ci-guard' denied request"
 	exists := apierrors.NewAlreadyExists(schema.GroupResource{Group: "cluster.x-k8s.io", Resource: "clusters"}, "hydra-mgmt")
 	for name, tc := range map[string]struct {
 		replies []error
 		want    string
+		deleted bool
 	}{
-		"enforced at once":        {[]error{denied}, ""},
-		"enforced after a moment": {[]error{exists, exists, denied}, ""},
-		"never enforced":          {[]error{exists}, "was not enforced within"},
-		"the write went through":  {[]error{nil}, "is not enforced"},
-		"another error":           {[]error{apierrors.NewForbidden(schema.GroupResource{Resource: "clusters"}, "x", errors.New("rbac"))}, "checking that hydra-ci-guard is enforced"},
+		"enforced at once":        {replies: []error{denied}},
+		"enforced after a moment": {replies: []error{exists, exists, denied}},
+		"never enforced":          {replies: []error{exists}, want: "was not enforced within"},
+		"the write went through":  {replies: []error{nil}, want: "is not enforced", deleted: true},
+		"another error":           {replies: []error{apierrors.NewForbidden(schema.GroupResource{Resource: "clusters"}, "x", errors.New("rbac"))}, want: "checking that hydra-ci-guard is enforced"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			calls := 0
+			calls, deletes := 0, 0
 			s := runtime.NewScheme()
-			c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(s).Build(), interceptor.Funcs{
+			ci := interceptor.NewClient(fake.NewClientBuilder().WithScheme(s).Build(), interceptor.Funcs{
 				Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
 					r := tc.replies[min(calls, len(tc.replies)-1)]
 					calls++
 					return r
 				},
 			})
-			err := probeGuard(t.Context(), c, mg, 100*time.Millisecond)
+			admin := interceptor.NewClient(fake.NewClientBuilder().WithScheme(s).Build(), interceptor.Funcs{
+				Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+					deletes++
+					return nil
+				},
+			})
+			err := probeGuard(t.Context(), ci, admin, probe, 100*time.Millisecond, io.Discard)
 			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
 				t.Errorf("want %q, got %v", tc.want, err)
+			}
+			if (deletes > 0) != tc.deleted {
+				t.Errorf("deletes = %d", deletes)
 			}
 		})
 	}
@@ -331,7 +410,7 @@ func TestCIInitNeedsItsFlags(t *testing.T) {
 
 func TestCIInitWaitsForTheToken(t *testing.T) {
 	withFakeManagement(t, capiCluster("default", "hydra-mgmt", "mgmt.example", 6443), tokenSecret(false))
-	g := &fakeGH{env: `{}`}
+	g := &fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`}
 	withFakeGH(t, g)
 	_, _, err := run(t, append(initArgs, "--yes", "--timeout", "50ms")...)
 	if err == nil || !strings.Contains(err.Error(), "was not filled in") {
@@ -346,7 +425,7 @@ func TestCIInitWaitsForTheToken(t *testing.T) {
 
 func TestCIInitReportsAFailedStore(t *testing.T) {
 	withFakeManagement(t, capiCluster("default", "hydra-mgmt", "mgmt.example", 6443), tokenSecret(true))
-	withFakeGH(t, &fakeGH{env: `{}`, setErr: errors.New("HTTP 403")})
+	withFakeGH(t, &fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`, setErr: errors.New("HTTP 403")})
 	_, errOut, err := run(t, append(initArgs, "--yes")...)
 	if err == nil || !strings.Contains(err.Error(), "rerun init") {
 		t.Fatalf("got %v", err)

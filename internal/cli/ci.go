@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,7 +30,6 @@ import (
 	"github.com/Petatron/hydra/internal/ciaccess"
 	"github.com/Petatron/hydra/internal/cluster"
 	"github.com/Petatron/hydra/internal/config"
-	"github.com/Petatron/hydra/internal/render"
 )
 
 // tokenPoll is how often init reads the token Secret while waiting; tests
@@ -39,6 +39,9 @@ var tokenPoll = 2 * time.Second
 // ciFieldManager is the server-side apply field manager of the CI access
 // objects: FieldManagerFor("ci-access").
 const ciFieldManager = "ci-access"
+
+// ciInitVerb is `hydra ci init`.
+const ciInitVerb = "init"
 
 // init's required flags.
 const (
@@ -69,27 +72,27 @@ func (in *ciInputs) addFlags(c *cobra.Command) {
 }
 
 // render loads the files and renders the access manifest.
-func (in *ciInputs) render() ([]byte, *config.ClusterConfig, error) {
+func (in *ciInputs) render() ([]byte, *config.ClusterConfig, []*config.ClusterConfig, error) {
 	if in.management == "" {
-		return nil, nil, errors.New("--management is required: the hydra.yaml of the management cluster, which CI may plan but never change")
+		return nil, nil, nil, errors.New("--management is required: the hydra.yaml of the management cluster, which CI may plan but never change")
 	}
 	if len(in.files) == 0 {
-		return nil, nil, errors.New("give the hydra.yaml of every cluster CI deploys with -f (repeat it)")
+		return nil, nil, nil, errors.New("give the hydra.yaml of every cluster CI deploys with -f (repeat it)")
 	}
 	mg, err := config.Load(in.management)
 	if err != nil {
-		return nil, nil, fmt.Errorf("--management %s: %w", in.management, err)
+		return nil, nil, nil, fmt.Errorf("--management %s: %w", in.management, err)
 	}
 	var clusters []*config.ClusterConfig
 	for _, f := range in.files {
 		c, err := config.Load(f)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", f, err)
+			return nil, nil, nil, fmt.Errorf("%s: %w", f, err)
 		}
 		clusters = append(clusters, c)
 	}
 	out, err := ciaccess.Render(ciaccess.Input{Management: mg, Clusters: clusters})
-	return out, mg, err
+	return out, mg, clusters, err
 }
 
 func newCIRenderCommand() *cobra.Command {
@@ -112,7 +115,7 @@ committed copy can be checked against a fresh render.`,
     -f clusters/mgmt/hydra.yaml -f clusters/wl0/hydra.yaml -o ci/access.yaml`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			manifest, _, err := in.render()
+			manifest, _, _, err := in.render()
 			if err != nil {
 				return err
 			}
@@ -150,6 +153,7 @@ type ciInitOptions struct {
 	server         string
 	yes            bool
 	forceConflicts bool
+	allowAnyBranch bool
 	timeout        time.Duration
 }
 
@@ -157,7 +161,7 @@ func newCIInitCommand() *cobra.Command {
 	var in ciInputs
 	var o ciInitOptions
 	c := &cobra.Command{
-		Use:   "init",
+		Use:   ciInitVerb,
 		Short: "Apply the CI access to the management cluster and store its kubeconfig as a GitHub environment secret",
 		Long: `init sets up a CI deploy for a site, in this order, and stops at the first
 failure. Every step is safe to repeat.
@@ -197,6 +201,7 @@ The kubeconfig's server is the management cluster's controlPlaneEndpoint
 	c.Flags().StringVar(&o.server, "server", "", "management API URL as CI reaches it (default https://<management controlPlaneEndpoint>:6443)")
 	c.Flags().BoolVar(&o.yes, "yes", false, "apply without asking")
 	c.Flags().BoolVar(&o.forceConflicts, "force-conflicts", false, "take over fields another manager set differently (an access manifest first applied with kubectl)")
+	c.Flags().BoolVar(&o.allowAnyBranch, "allow-any-branch", false, "store the secret even though the environment has no branch policy (any branch's workflow could read it)")
 	c.Flags().DurationVar(&o.timeout, "timeout", 2*time.Minute, "how long to wait for the token to be issued")
 	return c
 }
@@ -221,7 +226,7 @@ func (o *ciInitOptions) validate() error {
 	}
 	if o.server != "" {
 		u, err := url.Parse(o.server)
-		if err != nil || u.Scheme != "https" || u.Host == "" {
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
 			return fmt.Errorf("--server %q: want an https:// URL", o.server)
 		}
 	}
@@ -246,9 +251,13 @@ type environment struct {
 		ProtectedBranches    bool `json:"protected_branches"`
 		CustomBranchPolicies bool `json:"custom_branch_policies"`
 	} `json:"deployment_branch_policy"`
-	ProtectionRules []struct {
-		Type string `json:"type"`
-	} `json:"protection_rules"`
+}
+
+// noBranchPolicy reports whether every branch's workflow may use the
+// environment, and so read its secrets.
+func (e *environment) noBranchPolicy() bool {
+	p := e.DeploymentBranchPolicy
+	return p == nil || (!p.ProtectedBranches && !p.CustomBranchPolicies)
 }
 
 // readEnvironment reads the environment, or says to create it. A missing
@@ -270,9 +279,12 @@ func runCIInit(cmd *cobra.Command, in *ciInputs, o *ciInitOptions) error {
 	if err := o.validate(); err != nil {
 		return err
 	}
-	manifest, mg, err := in.render()
+	manifest, mg, clusters, err := in.render()
 	if err != nil {
 		return err
+	}
+	if !slices.ContainsFunc(clusters, func(c *config.ClusterConfig) bool { return c.Metadata.Name == mg.Metadata.Name }) {
+		return fmt.Errorf("give the management cluster's hydra.yaml with -f too: init proves the guard in its namespace, where CI must hold the rights plan uses (render alone can leave it out)")
 	}
 	server, err := ciServer(o, mg)
 	if err != nil {
@@ -282,10 +294,14 @@ func runCIInit(cmd *cobra.Command, in *ciInputs, o *ciInitOptions) error {
 	if err != nil {
 		return err
 	}
-	ctx := contextOf(cmd)
+	ctx, stop := interruptible(cmd)
+	defer stop()
 	env, err := readEnvironment(ctx, cmd, o)
 	if err != nil {
 		return err
+	}
+	if env.noBranchPolicy() && !o.allowAnyBranch {
+		return fmt.Errorf("GitHub environment %s of %s has no branch policy, so any branch's workflow could read the kubeconfig. Restrict it to your default branch (Settings → Environments → %s), or pass --allow-any-branch if another control covers it. Nothing was applied", o.env, o.repo, o.env)
 	}
 
 	t, err := manager(cmd, o.mgmtKubeconfig, mg.Metadata.Name)
@@ -307,17 +323,14 @@ func runCIInit(cmd *cobra.Command, in *ciInputs, o *ciInitOptions) error {
 			return err
 		}
 	}
-	if err := t.m.Apply(ctx, objs, ciFieldManager, o.forceConflicts); err != nil {
-		if apierrors.IsConflict(err) {
-			return fmt.Errorf("%w\n(for the CI access, the other manager is usually an earlier `kubectl apply` of it: review `hydra ci render`, then rerun with --force-conflicts)", err)
-		}
+	if err := applyInOrder(ctx, t.m.C, objs, o.forceConflicts, errOut); err != nil {
 		return err
 	}
 	data, err := waitForToken(ctx, t.m.C, o.timeout, tokenPoll)
 	if err != nil {
 		return err
 	}
-	if err := guardEnforced(ctx, t, data["token"], mg, o.timeout); err != nil {
+	if err := guardEnforced(ctx, t, data["token"], mg, o.timeout, errOut); err != nil {
 		return err
 	}
 	kc, err := ciaccess.Kubeconfig(server, data)
@@ -425,18 +438,49 @@ func waitForToken(ctx context.Context, c client.Client, timeout, poll time.Durat
 	}
 }
 
+// applyInOrder server-side applies the objects exactly as listed and
+// confirmed, one by one: the policy first, then each Namespace, then the
+// identity and its rights. Nothing is applied that the prompt did not show.
+func applyInOrder(ctx context.Context, c client.Client, objs []*unstructured.Unstructured, force bool, errOut io.Writer) error {
+	opts := []client.ApplyOption{client.FieldOwner(cluster.FieldManagerFor(ciFieldManager))}
+	if force {
+		opts = append(opts, client.ForceOwnership)
+	}
+	for _, o := range objs {
+		what := describeObject(o.GetKind(), o.GetNamespace(), o.GetName())
+		if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(o.DeepCopy()), opts...); err != nil {
+			if apierrors.IsConflict(err) {
+				return fmt.Errorf("applying %s: another field manager, usually an earlier `kubectl apply` of this access, owns fields set differently; nothing of theirs was changed. Review `hydra ci render`, then rerun with --force-conflicts: %w", what, err)
+			}
+			return fmt.Errorf("applying %s: %w", what, err)
+		}
+	}
+	_, _ = fmt.Fprintf(errOut, "applied %d objects\n", len(objs))
+	return nil
+}
+
 // guardEnforced waits until the API server enforces hydra-ci-guard for the
 // CI identity, proven with its own token, before that token is stored
-// anywhere. A policy just created or changed takes the API server a moment
-// to load, and in that moment the identity's RBAC stands unguarded (seen on
-// kind: one real write to the management cluster's Cluster passed right after
-// an update, the next was denied).
+// anywhere. A policy just created takes the API server a moment to load, and
+// in that moment the identity's RBAC stands unguarded (seen on kind: one real
+// write to the management cluster's Cluster passed right after an update,
+// the next was denied).
 //
-// The probe writes nothing either way: it creates the management cluster's
-// Cluster, which exists (checkIsManagement saw it). Validating admission runs
-// before storage, so an enforced policy denies it, and otherwise storage
-// answers AlreadyExists.
-var guardEnforced = func(ctx context.Context, t *target, token []byte, mg *config.ClusterConfig, timeout time.Duration) error {
+// The probe writes nothing: it creates, as CI, a copy of the management
+// cluster's live Cluster (spec and labels, so that the CRD schema and Cluster
+// API's webhook accept the body). The policy runs before storage, so an
+// enforced policy denies it, and otherwise storage answers AlreadyExists.
+//
+// It proves that a guard is enforced, not which version: when init changes
+// an already-loaded policy, the old one denies the probe too, and the new
+// rules may still be loading for a moment after init returns.
+var guardEnforced = func(ctx context.Context, t *target, token []byte, mg *config.ClusterConfig, timeout time.Duration, errOut io.Writer) error {
+	live := &unstructured.Unstructured{}
+	live.SetAPIVersion("cluster.x-k8s.io/v1beta2")
+	live.SetKind("Cluster")
+	if err := t.m.C.Get(ctx, client.ObjectKey{Namespace: mg.Metadata.Namespace, Name: mg.Metadata.Name}, live); err != nil {
+		return fmt.Errorf("reading Cluster %s/%s for the guard probe: %w", mg.Metadata.Namespace, mg.Metadata.Name, err)
+	}
 	rc, err := clientcmd.RESTConfigFromKubeConfig(t.dialled)
 	if err != nil {
 		return err
@@ -447,35 +491,52 @@ var guardEnforced = func(ctx context.Context, t *target, token []byte, mg *confi
 	if err != nil {
 		return err
 	}
-	return probeGuard(ctx, c, mg, timeout)
+	return probeGuard(ctx, c, t.m.C, probeCopy(live), timeout, errOut)
 }
 
-// probeGuard is guardEnforced's probe, through c, which authenticates as the
-// CI identity.
-func probeGuard(ctx context.Context, c client.Client, mg *config.ClusterConfig, timeout time.Duration) error {
+// probeCopy is the live Cluster's identity, labels and spec, nothing the
+// server owns (resourceVersion, uid, status), so its create reaches storage.
+func probeCopy(live *unstructured.Unstructured) *unstructured.Unstructured {
+	p := &unstructured.Unstructured{Object: map[string]any{}}
+	p.SetAPIVersion(live.GetAPIVersion())
+	p.SetKind(live.GetKind())
+	p.SetNamespace(live.GetNamespace())
+	p.SetName(live.GetName())
+	p.SetLabels(live.GetLabels())
+	if spec, ok := live.Object["spec"]; ok {
+		p.Object["spec"] = spec
+	}
+	return p
+}
+
+// probeGuard creates probe through ci, which authenticates as the CI
+// identity, until the guard denies it. admin removes a copy that was created
+// (only if the original vanished meanwhile), so a race leaves nothing behind.
+func probeGuard(ctx context.Context, ci, admin client.Client, probe *unstructured.Unstructured, timeout time.Duration, errOut io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	what := describeObject(probe.GetKind(), probe.GetNamespace(), probe.GetName())
+	waiting := false
 	for {
-		probe := &unstructured.Unstructured{}
-		probe.SetAPIVersion("cluster.x-k8s.io/v1beta2")
-		probe.SetKind("Cluster")
-		probe.SetNamespace(mg.Metadata.Namespace)
-		probe.SetName(mg.Metadata.Name)
-		probe.SetLabels(map[string]string{render.ClusterLabelKey: mg.Metadata.Name})
-		err := c.Create(ctx, probe)
+		err := ci.Create(ctx, probe.DeepCopy())
 		switch {
 		case err != nil && strings.Contains(err.Error(), ciaccess.PolicyName):
 			return nil
 		case err == nil:
-			// Only if the Cluster vanished since checkIsManagement: nothing
-			// guarded the write. Never store the token after that.
-			return fmt.Errorf("the CI identity created Cluster %s/%s: %s is not enforced. Inspect the policy; nothing was stored", mg.Metadata.Namespace, mg.Metadata.Name, ciaccess.PolicyName)
+			if derr := admin.Delete(context.WithoutCancel(ctx), probe.DeepCopy()); derr != nil && !apierrors.IsNotFound(derr) {
+				_, _ = fmt.Fprintf(errOut, "warning: could not delete the probe's copy of %s: %v\n", what, derr)
+			}
+			return fmt.Errorf("the CI identity created %s: %s is not enforced. Inspect the policy; nothing was stored", what, ciaccess.PolicyName)
 		case !apierrors.IsAlreadyExists(err) && ctx.Err() == nil:
-			return fmt.Errorf("checking that %s is enforced, as the CI identity: %w. Nothing was stored", ciaccess.PolicyName, err)
+			return fmt.Errorf("checking that %s is enforced, as the CI identity (creating a copy of %s): %w. Nothing was stored", ciaccess.PolicyName, what, err)
+		}
+		if !waiting {
+			waiting = true
+			_, _ = fmt.Fprintf(errOut, "waiting for the API server to enforce %s (a new policy takes a moment to load)\n", ciaccess.PolicyName)
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%s was not enforced within %s: the CI identity's writes to %s are not yet refused. Nothing was stored; rerun init", ciaccess.PolicyName, timeout, mg.Metadata.Name)
+			return fmt.Errorf("%s was not enforced within %s: the CI identity's writes to %s are not yet refused. Nothing was stored; rerun init", ciaccess.PolicyName, timeout, what)
 		case <-time.After(tokenPoll):
 		}
 	}
@@ -489,8 +550,8 @@ func ciChecklist(o *ciInitOptions, server string, env *environment) string {
 	fmt.Fprintf(&b, "  [ ] Network: the runner must reach %s and nothing else it does not need.\n"+
 		"      Whoever owns the path (a VPN or tailnet admin, a tunnel, a self-hosted runner) sets it up;\n"+
 		"      hydra does not. Check it with a run that holds no credentials.\n", server)
-	if env.DeploymentBranchPolicy == nil {
-		fmt.Fprintf(&b, "  [ ] Environment %s: NO BRANCH POLICY. Any branch's workflow can read the secret.\n"+
+	if env.noBranchPolicy() {
+		fmt.Fprintf(&b, "  [ ] Environment %s: NO BRANCH POLICY (stored anyway, --allow-any-branch). Any branch's workflow can read the secret.\n"+
 			"      Restrict it to your default branch (Settings → Environments → %s).\n", o.env, o.env)
 	} else {
 		fmt.Fprintf(&b, "  [x] Environment %s has a branch policy; confirm it allows your default branch only.\n", o.env)

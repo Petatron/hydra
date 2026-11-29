@@ -50,8 +50,10 @@ type Input struct {
 	// control-plane address are what the policy protects; CI may plan it but
 	// never change it, and is never given its Secrets.
 	Management *config.ClusterConfig
-	// Clusters are every cluster CI deploys. Management may be among them
-	// (it is planned too); it is recognised by name.
+	// Clusters are every cluster CI deploys. Management may be among them,
+	// recognised by name: then CI may plan it (dry runs) in its namespace.
+	// Left out, CI gets no rights in the management cluster's namespace unless
+	// another cluster lives there.
 	Clusters []*config.ClusterConfig
 }
 
@@ -113,7 +115,13 @@ func build(in Input) (*data, error) {
 		return nil, errors.New("no clusters: give the hydra.yaml of every cluster CI deploys")
 	}
 
-	secrets := map[string][]string{mg.Metadata.Namespace: nil}
+	if err := checkNamespace(mg.Metadata.Name, mg.Metadata.Namespace); err != nil {
+		return nil, err
+	}
+	// A namespace is granted only when a cluster CI deploys lives there. The
+	// management cluster's is granted only when it is among Clusters: its Role
+	// is what authorizes plan's dry runs, and nothing else needs it.
+	secrets := map[string][]string{}
 	seen := map[string]string{}
 	for _, c := range in.Clusters {
 		name, ns := c.Metadata.Name, c.Metadata.Namespace
@@ -127,6 +135,9 @@ func build(in Input) (*data, error) {
 		if name == mg.Metadata.Name {
 			if ns != mg.Metadata.Namespace {
 				return nil, fmt.Errorf("cluster %s/%s has the management cluster's name but not its namespace (%s)", ns, name, mg.Metadata.Namespace)
+			}
+			if _, ok := secrets[ns]; !ok {
+				secrets[ns] = nil
 			}
 			continue // planned, never written; its Secrets are never granted
 		}
