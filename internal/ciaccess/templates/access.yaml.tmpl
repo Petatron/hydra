@@ -56,7 +56,7 @@ spec:
         resources: ["*/*"]  # every resource and subresource, should RBAC ever grant one
   matchConditions:
     - name: hydra-ci-only
-      expression: {{ q (printf "request.userInfo.username == %s" (cel .Username)) }}
+      expression: {{ q (usernameMatch .Usernames) }}
     - name: real-writes-only
       expression: '!request.dryRun'
   variables:
@@ -115,11 +115,13 @@ metadata:
 spec:
   policyName: {{ .PolicyName }}
   validationActions: ["Deny"]
+{{- if .BindServiceAccount }}
 ---
 apiVersion: v1
 kind: Namespace
 metadata:
   name: {{ .AccessNamespace }}
+{{- end }}
 {{- range .Namespaces }}
 ---
 # The namespace of a cluster CI deploys: applied here so that its Role below
@@ -129,6 +131,7 @@ kind: Namespace
 metadata:
   name: {{ .Name }}
 {{- end }}
+{{- if .BindServiceAccount }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -146,6 +149,7 @@ metadata:
   annotations:
     kubernetes.io/service-account.name: {{ .ServiceAccount }}
 type: kubernetes.io/service-account-token
+{{- end }}
 {{- range .Namespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -204,9 +208,7 @@ roleRef:
   kind: Role
   name: {{ $.ServiceAccount }}
 subjects:
-  - kind: ServiceAccount
-    name: {{ $.ServiceAccount }}
-    namespace: {{ $.AccessNamespace }}
+{{- template "subjects" $ }}
 {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -228,6 +230,18 @@ roleRef:
   kind: ClusterRole
   name: {{ .ServiceAccount }}
 subjects:
+{{- template "subjects" . }}
+{{- define "subjects" }}
+{{- if .BindServiceAccount }}
   - kind: ServiceAccount
     name: {{ .ServiceAccount }}
     namespace: {{ .AccessNamespace }}
+{{- end }}
+{{- range .Users }}
+  # A token user: usernamePrefix + the claim the management cluster's
+  # authenticator maps (spec.controlPlane.authentication).
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: {{ q . }}
+{{- end }}
+{{- end }}

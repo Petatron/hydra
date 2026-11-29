@@ -129,6 +129,16 @@ spec:
   kubeadmConfigSpec:
     files:
 {{- template "nodeFiles" . }}
+{{- if .AuthConfig }}
+      # The API server's structured authentication configuration (PET-106),
+      # from spec.controlPlane.authentication. Mounted read-only into the API
+      # server by clusterConfiguration below.
+      - path: {{ .AuthConfigPath }}
+        owner: root:root
+        permissions: "0644"
+        content: |
+{{ indent 10 .AuthConfig }}
+{{- end }}
       # Kubelet graceful node shutdown (PET-69), applied as a kubeadm patch;
       # patches.directory below must name this file's directory.
       - path: /etc/kubeadm/patches/kubeletconfiguration0+merge.yaml
@@ -289,6 +299,19 @@ spec:
               - name: kubeconfig
                 hostPath:
                   path: /etc/kubernetes/admin.conf
+{{- if .AuthConfig }}
+    clusterConfiguration:
+      apiServer:
+        extraArgs:
+          - name: authentication-config
+            value: {{ .AuthConfigPath }}
+        extraVolumes:
+          - name: hydra-authentication
+            hostPath: {{ .AuthConfigDir }}
+            mountPath: {{ .AuthConfigDir }}
+            readOnly: true
+            pathType: Directory
+{{- end }}
     initConfiguration:
       nodeRegistration:
         criSocket: unix:///run/containerd/containerd.sock

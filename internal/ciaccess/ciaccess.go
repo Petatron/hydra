@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,6 +52,13 @@ type Input struct {
 	// control-plane address are what the policy protects; CI may plan it but
 	// never change it, and is never given its Secrets.
 	Management *config.ClusterConfig
+	// Users are token users CI may authenticate as instead of, or during a
+	// migration beside, the ServiceAccount: usernamePrefix + the mapped
+	// claim of one of Management's JWT authenticators (PET-106).
+	Users []string
+	// NoServiceAccount leaves the ServiceAccount and its long-lived token
+	// out, once CI authenticates with Users only.
+	NoServiceAccount bool
 	// Clusters are every cluster CI deploys. Management may be among them,
 	// recognised by name: then CI may plan it (dry runs) in its namespace.
 	// Left out, CI gets no rights in the management cluster's namespace unless
@@ -63,7 +71,7 @@ var (
 	accessTemplate string
 
 	tmpl = template.Must(template.New("access").
-		Funcs(template.FuncMap{"q": strconv.Quote, "cel": celString, "list": quotedList}).
+		Funcs(template.FuncMap{"q": strconv.Quote, "cel": celString, "list": quotedList, "usernameMatch": usernameMatch}).
 		Option("missingkey=error").
 		Parse(accessTemplate))
 )
@@ -74,15 +82,17 @@ type namespace struct {
 }
 
 type data struct {
-	AccessNamespace   string
-	ServiceAccount    string
-	TokenSecret       string
-	PolicyName        string
-	Username          string
-	Protected         string
-	ProtectedEndpoint string
-	Namespaces        []namespace
-	NamespaceNames    []string
+	AccessNamespace    string
+	ServiceAccount     string
+	TokenSecret        string
+	PolicyName         string
+	Usernames          []string
+	Users              []string
+	BindServiceAccount bool
+	Protected          string
+	ProtectedEndpoint  string
+	Namespaces         []namespace
+	NamespaceNames     []string
 }
 
 // Render returns the access manifest for in, or why it cannot be rendered.
@@ -114,6 +124,9 @@ func build(in Input) (*data, error) {
 	}
 	if len(in.Clusters) == 0 {
 		return nil, errors.New("no clusters: give the hydra.yaml of every cluster CI deploys")
+	}
+	if err := checkUsers(in); err != nil {
+		return nil, err
 	}
 
 	if err := checkNamespace(mg.Metadata.Name, mg.Metadata.Namespace); err != nil {
@@ -168,13 +181,14 @@ func build(in Input) (*data, error) {
 		return nil, fmt.Errorf("namespace %s holds the management cluster %s and a cluster CI deploys, so CI would get write rights beside the management cluster without planning it: give the management cluster's hydra.yaml with -f too, or move the other cluster to a namespace of its own", mg.Metadata.Namespace, mg.Metadata.Name)
 	}
 	d := &data{
-		AccessNamespace:   AccessNamespace,
-		ServiceAccount:    ServiceAccount,
-		TokenSecret:       TokenSecret,
-		PolicyName:        PolicyName,
-		Username:          Username(),
-		Protected:         mg.Metadata.Name,
-		ProtectedEndpoint: endpoint,
+		AccessNamespace:    AccessNamespace,
+		ServiceAccount:     ServiceAccount,
+		TokenSecret:        TokenSecret,
+		PolicyName:         PolicyName,
+		BindServiceAccount: !in.NoServiceAccount,
+		Users:              slices.Sorted(slices.Values(in.Users)),
+		Protected:          mg.Metadata.Name,
+		ProtectedEndpoint:  endpoint,
 	}
 	for ns, s := range secrets {
 		slices.Sort(s)
@@ -183,7 +197,65 @@ func build(in Input) (*data, error) {
 	}
 	slices.SortFunc(d.Namespaces, func(a, b namespace) int { return strings.Compare(a.Name, b.Name) })
 	slices.Sort(d.NamespaceNames)
+	if d.BindServiceAccount {
+		d.Usernames = append(d.Usernames, Username())
+	}
+	d.Usernames = append(d.Usernames, d.Users...)
 	return d, nil
+}
+
+// userRE is a token user hydra binds: the characters a prefixed sub
+// claim holds, and nothing that could break the policy's CEL or YAML.
+var userRE = regexp.MustCompile(`^[A-Za-z0-9._:/@-]{1,253}$`)
+
+// checkUsers refuses token users no token could carry, or that could be
+// someone else: each must start with the usernamePrefix of one of the
+// management cluster's JWT authenticators, so it is a user only a token from
+// that issuer yields, never a system: user or a certificate's.
+func checkUsers(in Input) error {
+	if in.NoServiceAccount && len(in.Users) == 0 {
+		return errors.New("no identity: without the ServiceAccount, give at least one token user (--user)")
+	}
+	var prefixes []string
+	if a := in.Management.Spec.ControlPlane.Authentication; a != nil {
+		for _, j := range a.JWT {
+			prefixes = append(prefixes, j.UsernamePrefix)
+		}
+	}
+	seen := map[string]bool{}
+	for _, u := range in.Users {
+		if seen[u] {
+			return fmt.Errorf("user %q is given twice", u)
+		}
+		seen[u] = true
+		if len(prefixes) == 0 {
+			return fmt.Errorf("user %q: the management cluster's hydra.yaml trusts no token issuer (spec.controlPlane.authentication), so no token can carry this user", u)
+		}
+		if !slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(u, p) && len(u) > len(p) }) {
+			return fmt.Errorf("user %q starts with none of the management cluster's usernamePrefixes %q, so no token yields it", u, prefixes)
+		}
+		if strings.HasPrefix(u, "system:") || !userRE.MatchString(u) {
+			return fmt.Errorf("user %q cannot be bound: only letters, digits and - _ . : / @, and never a system: user", u)
+		}
+	}
+	return nil
+}
+
+// usernameMatch is the policy's CEL match on the CI identities: one
+// equality when there is one, as the hand-kept policy had.
+func usernameMatch(names []string) (string, error) {
+	quoted := make([]string, len(names))
+	for i, n := range names {
+		c, err := celString(n)
+		if err != nil {
+			return "", err
+		}
+		quoted[i] = c
+	}
+	if len(quoted) == 1 {
+		return "request.userInfo.username == " + quoted[0], nil
+	}
+	return "request.userInfo.username in [" + strings.Join(quoted, ", ") + "]", nil
 }
 
 // checkNamespace refuses namespaces CI must never be granted rights in: the

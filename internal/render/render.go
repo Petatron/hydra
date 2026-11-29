@@ -75,7 +75,7 @@ var (
 	clusterTemplate string
 
 	tmpl = template.Must(template.New("cluster").
-		Funcs(template.FuncMap{"q": strconv.Quote, "nodeSetupArgs": newNodeSetupArgs}).
+		Funcs(template.FuncMap{"q": strconv.Quote, "nodeSetupArgs": newNodeSetupArgs, "indent": indentLines}).
 		Option("missingkey=error").
 		Parse(clusterTemplate))
 )
@@ -115,6 +115,11 @@ type data struct {
 	CNILabelKey     string
 	ClusterLabelKey string
 	Pools           []pool
+	// AuthConfig is the API server's AuthenticationConfiguration, empty
+	// without spec.controlPlane.authentication.
+	AuthConfig     string
+	AuthConfigPath string
+	AuthConfigDir  string
 }
 
 type pool struct {
@@ -166,6 +171,13 @@ func Render(c *config.ClusterConfig, opts Options) ([]byte, error) {
 	}
 	if HydraCNI(c) {
 		d.CNILabelKey = CNILabelKey
+	}
+	if a := c.Spec.ControlPlane.Authentication; a != nil {
+		ac, err := AuthenticationConfig(a)
+		if err != nil {
+			return nil, err
+		}
+		d.AuthConfig, d.AuthConfigPath, d.AuthConfigDir = ac, AuthConfigPath, AuthConfigDir
 	}
 	if ep := c.Spec.Network.ControlPlaneEndpoint; ep != "" {
 		host, port, err := config.SplitEndpoint(ep)

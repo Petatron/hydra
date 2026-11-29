@@ -2,9 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,7 +98,11 @@ func withFakeGH(t *testing.T, g *fakeGH) {
 	guardEnforced = func(context.Context, *target, []byte, *config.ClusterConfig, time.Duration, io.Writer) error {
 		return nil
 	}
-	t.Cleanup(func() { ghRunner, tokenPoll, guardEnforced = orig, origPoll, origGuard })
+	origAs := guardEnforcedAs
+	guardEnforcedAs = func(context.Context, *target, string, []string, *config.ClusterConfig, time.Duration, io.Writer) error {
+		return nil
+	}
+	t.Cleanup(func() { ghRunner, tokenPoll, guardEnforced, guardEnforcedAs = orig, origPoll, origGuard, origAs })
 }
 
 // withFakeManagementInterceptor is withFakeManagement with interceptors.
@@ -225,8 +233,12 @@ func TestCIInitAppliesInTheListedOrder(t *testing.T) {
 	if _, errOut, err := run(t, append(initArgs, "--yes")...); err != nil {
 		t.Fatalf("%v\n%s", err, errOut)
 	}
-	want := []string{"ValidatingAdmissionPolicy/hydra-ci-guard", "ValidatingAdmissionPolicyBinding/hydra-ci-guard",
-		"Namespace/hydra-ci-access", "Namespace/default", "Namespace/demo"}
+	// Namespaces, then the bindings shrunk to subjects already bound (none
+	// on a fresh install), then the policy before any binding that adds a
+	// subject.
+	want := []string{"Namespace/hydra-ci-access", "Namespace/default", "Namespace/demo",
+		"RoleBinding/hydra-ci", "RoleBinding/hydra-ci", "ClusterRoleBinding/hydra-ci",
+		"ValidatingAdmissionPolicy/hydra-ci-guard", "ValidatingAdmissionPolicyBinding/hydra-ci-guard"}
 	if len(applied) < len(want) || strings.Join(applied[:len(want)], ",") != strings.Join(want, ",") {
 		t.Errorf("applied = %v", applied)
 	}
@@ -363,6 +375,7 @@ func TestProbeGuard(t *testing.T) {
 
 	denied := apierrors.NewInvalid(schema.GroupKind{Group: "cluster.x-k8s.io", Kind: "Cluster"}, "hydra-mgmt", nil)
 	denied.ErrStatus.Message = "ValidatingAdmissionPolicy 'hydra-ci-guard' with binding 'hydra-ci-guard' denied request"
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "clusters"}, "x", errors.New("rbac"))
 	exists := apierrors.NewAlreadyExists(schema.GroupResource{Group: "cluster.x-k8s.io", Resource: "clusters"}, "hydra-mgmt")
 	for name, tc := range map[string]struct {
 		replies []error
@@ -375,7 +388,10 @@ func TestProbeGuard(t *testing.T) {
 		"never enforced":          {replies: []error{exists}, want: "was not enforced within"},
 		"the write went through":  {replies: []error{nil}, want: "is not enforced", deleted: true},
 		"created, but no uid":     {replies: []error{nil}, want: "is not enforced", noUID: true},
-		"another error":           {replies: []error{apierrors.NewForbidden(schema.GroupResource{Resource: "clusters"}, "x", errors.New("rbac"))}, want: "checking that hydra-ci-guard is enforced"},
+		"rbac not yet":            {replies: []error{forbidden, forbidden, denied}},
+		"rbac never":              {replies: []error{forbidden}, want: "still refused by RBAC"},
+		"rbac then policy slow":   {replies: []error{forbidden, exists}, want: "was not enforced within"},
+		"another error":           {replies: []error{apierrors.NewBadRequest("no")}, want: "checking that hydra-ci-guard is enforced"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			calls, deletes := 0, 0
@@ -459,4 +475,261 @@ func TestStaleRoleWarningIsBastionAware(t *testing.T) {
 			t.Errorf("tunnel %v: bastion note = %v\n%s", tun != nil, got, out.String())
 		}
 	}
+}
+
+// A management cluster that trusts GitHub's OIDC tokens, as the example does.
+const exOIDC = "../../examples/management-ci-oidc.yaml"
+
+const exUser = "github:repo:example-org/gitops:environment:deploy"
+
+func TestCIRenderWithATokenUser(t *testing.T) {
+	out, _, err := run(t, "ci", "render", "--management", exOIDC, "-f", exOIDC, "--user", exUser, "--no-service-account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "kind: ServiceAccount\n") || !strings.Contains(out, "kind: User") || !strings.Contains(out, "request.userInfo.username == '"+exUser+"'") {
+		t.Errorf("render:\n%s", out)
+	}
+	if _, _, err := run(t, "ci", "render", "--management", exMgmt, "-f", exMgmt, "--user", exUser); err == nil || !strings.Contains(err.Error(), "trusts no token issuer") {
+		t.Errorf("a management cluster without an authenticator: got %v", err)
+	}
+}
+
+// Token users only: no ServiceAccount token waited for or stored, the guard
+// proven for the user, and a kubeconfig without a credential written.
+func TestCIInitWithATokenUserWritesAKubeconfigAndStoresNothing(t *testing.T) {
+	withFakeManagement(t, capiCluster("default", "mgmt", "mgmt.example", 6443))
+	// CI's kubeconfig takes its CA from the management kubeconfig.
+	withCA := strings.Replace(testKubeconfig, `server: "https://mgmt.example:6443"`,
+		`server: "https://mgmt.example:6443", certificate-authority-data: "`+base64.StdEncoding.EncodeToString([]byte("THE-CA"))+`"`, 1)
+	managementTarget = func(string, string) ([]byte, string, error) { return []byte(withCA), "test-mgmt", nil }
+	g := &fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`}
+	withFakeGH(t, g)
+	var probed []string
+	guardEnforcedAs = func(ctx context.Context, tg *target, user string, groups []string, _ *config.ClusterConfig, _ time.Duration, _ io.Writer) error {
+		// Before binding, the user has no rights yet: no live binding names it.
+		var rb rbacv1.RoleBinding
+		bound := false
+		if tg.m.C.Get(ctx, client.ObjectKey{Namespace: "default", Name: ciaccess.ServiceAccount}, &rb) == nil {
+			for _, sub := range rb.Subjects {
+				bound = bound || sub.Name == user
+			}
+		}
+		probed = append(probed, fmt.Sprintf("%s%v bound=%v", user, groups, bound))
+		return nil
+	}
+	tokenProbe := false
+	guardEnforced = func(context.Context, *target, []byte, *config.ClusterConfig, time.Duration, io.Writer) error {
+		tokenProbe = true
+		return nil
+	}
+	kcPath := filepath.Join(t.TempDir(), "mgmt.kubeconfig")
+	out, errOut, err := run(t, "ci", "init", "--management", exOIDC, "-f", exOIDC, "--user", exUser, "--no-service-account",
+		"--management-kubeconfig", "/m.kubeconfig", "--repo", "org/gitops", "--env", "deploy", "--kubeconfig-out", kcPath, "--yes")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errOut)
+	}
+	want := exUser + "[system:masters system:authenticated] bound=false," + exUser + "[system:authenticated] bound=true"
+	if strings.Join(probed, ",") != want || tokenProbe {
+		t.Errorf("probed users %v, token probe %v", probed, tokenProbe)
+	}
+	for _, call := range g.calls {
+		if call[0] == "secret" {
+			t.Error("no secret may be stored for a token user")
+		}
+	}
+	kc, err := clientcmd.LoadFromFile(kcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := kc.AuthInfos[kc.Contexts[kc.CurrentContext].AuthInfo]
+	if u.Token != "" || u.Exec == nil || strings.Join(u.Exec.Args, " ") != "ci token --audience hydra:mgmt" {
+		t.Errorf("kubeconfig user = %+v", u)
+	}
+	cl := kc.Clusters[kc.Contexts[kc.CurrentContext].Cluster]
+	if cl.Server != "https://192.0.2.10:6443" || string(cl.CertificateAuthorityData) != "THE-CA" {
+		t.Errorf("cluster = %s, CA %q", cl.Server, cl.CertificateAuthorityData)
+	}
+	if !strings.Contains(out, "first run is the proof of the token path") {
+		t.Errorf("checklist:\n%s", out)
+	}
+}
+
+func TestCIInitTokenUserNeedsAKubeconfigPath(t *testing.T) {
+	_, _, err := run(t, "ci", "init", "--management", exOIDC, "-f", exOIDC, "--user", exUser, "--no-service-account",
+		"--management-kubeconfig", "/m", "--repo", "o/r", "--env", "e")
+	if err == nil || !strings.Contains(err.Error(), "--kubeconfig-out required") {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestCITokenPrintsAnExecCredential(t *testing.T) {
+	exp := time.Now().Add(5 * time.Minute).Unix()
+	payload, _ := json.Marshal(map[string]any{"exp": exp})
+	tok := "h." + base64.RawURLEncoding.EncodeToString(payload) + ".s"
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("audience") != "hydra:mgmt" || r.Header.Get("Authorization") != "Bearer rt" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte(`{"value":"` + tok + `"}`))
+	}))
+	defer srv.Close()
+	orig := tokenHTTPClient
+	tokenHTTPClient = srv.Client()
+	t.Cleanup(func() { tokenHTTPClient = orig })
+	t.Setenv(ciaccess.EnvTokenRequestURL, srv.URL+"/?x=1")
+	t.Setenv(ciaccess.EnvTokenRequestToken, "rt")
+	out, _, err := run(t, "ci", "token", "--audience", "hydra:mgmt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cred struct {
+		Kind   string
+		Status struct{ Token string }
+	}
+	if err := json.Unmarshal([]byte(out), &cred); err != nil || cred.Kind != "ExecCredential" || cred.Status.Token != tok {
+		t.Errorf("out=%s err=%v", out, err)
+	}
+}
+
+// If the guard is not proven for a token user, its rights are never bound.
+func TestCIInitBindsNoTokenUserWhoseGuardIsUnproven(t *testing.T) {
+	c := withFakeManagement(t, capiCluster("default", "mgmt", "mgmt.example", 6443))
+	withFakeGH(t, &fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`})
+	guardEnforcedAs = func(context.Context, *target, string, []string, *config.ClusterConfig, time.Duration, io.Writer) error {
+		return errors.New("hydra-ci-guard was not enforced")
+	}
+	_, _, err := run(t, "ci", "init", "--management", exOIDC, "-f", exOIDC, "--user", exUser, "--no-service-account",
+		"--management-kubeconfig", "/m", "--repo", "o/r", "--env", "deploy", "--kubeconfig-out", filepath.Join(t.TempDir(), "k"), "--yes")
+	if err == nil || !strings.Contains(err.Error(), "the user's rights were not bound") {
+		t.Fatalf("got %v", err)
+	}
+	var rb rbacv1.RoleBinding
+	if err := c.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: ciaccess.ServiceAccount}, &rb); err == nil && len(rb.Subjects) > 0 {
+		t.Errorf("no subject may be bound before the guard is proven: %v", rb.Subjects)
+	}
+	var vap admissionv1.ValidatingAdmissionPolicy
+	if err := c.Get(t.Context(), client.ObjectKey{Name: ciaccess.PolicyName}, &vap); err != nil {
+		t.Error("the policy itself is applied first")
+	}
+}
+
+// Moving to --no-service-account leaves the old ServiceAccount, whose token
+// still authenticates: init says so.
+func TestCIInitWarnsAboutTheOldServiceAccount(t *testing.T) {
+	withFakeManagement(t, capiCluster("default", "mgmt", "mgmt.example", 6443),
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: ciaccess.AccessNamespace, Name: ciaccess.ServiceAccount}})
+	withCA := strings.Replace(testKubeconfig, `server: "https://mgmt.example:6443"`,
+		`server: "https://mgmt.example:6443", certificate-authority-data: "`+base64.StdEncoding.EncodeToString([]byte("CA"))+`"`, 1)
+	managementTarget = func(string, string) ([]byte, string, error) { return []byte(withCA), "test-mgmt", nil }
+	withFakeGH(t, &fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`})
+	_, errOut, err := run(t, "ci", "init", "--management", exOIDC, "-f", exOIDC, "--user", exUser, "--no-service-account",
+		"--management-kubeconfig", "/m.kubeconfig", "--repo", "o/r", "--env", "deploy", "--kubeconfig-out", filepath.Join(t.TempDir(), "k"), "--yes")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errOut)
+	}
+	if !strings.Contains(errOut, "the token still authenticates") || !strings.Contains(errOut, "delete namespace hydra-ci-access") {
+		t.Errorf("no warning about the old ServiceAccount:\n%s", errOut)
+	}
+}
+
+// An identity a render drops loses its rights before the policy stops
+// matching it: the bindings shrink first.
+func TestCIInitRemovesAnIdentityBeforeNarrowingThePolicy(t *testing.T) {
+	saSubject := rbacv1.Subject{Kind: "ServiceAccount", Name: ciaccess.ServiceAccount, Namespace: ciaccess.AccessNamespace}
+	live := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: ciaccess.ServiceAccount},
+		RoleRef: rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: ciaccess.ServiceAccount}, Subjects: []rbacv1.Subject{saSubject}}
+	var order []string
+	withFakeManagementInterceptor(t, interceptor.Funcs{
+		Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+			b, _ := json.Marshal(obj)
+			var m struct {
+				Kind     string
+				Subjects []map[string]any
+			}
+			_ = json.Unmarshal(b, &m)
+			if m.Kind == "RoleBinding" || m.Kind == "ValidatingAdmissionPolicy" {
+				order = append(order, fmt.Sprintf("%s/%d", m.Kind, len(m.Subjects)))
+			}
+			return c.Apply(ctx, obj, opts...)
+		},
+	}, capiCluster("default", "mgmt", "mgmt.example", 6443), live)
+	withCA := strings.Replace(testKubeconfig, `server: "https://mgmt.example:6443"`,
+		`server: "https://mgmt.example:6443", certificate-authority-data: "`+base64.StdEncoding.EncodeToString([]byte("CA"))+`"`, 1)
+	managementTarget = func(string, string) ([]byte, string, error) { return []byte(withCA), "test-mgmt", nil }
+	withFakeGH(t, &fakeGH{env: `{"deployment_branch_policy":{"protected_branches":true,"custom_branch_policies":false}}`})
+	_, errOut, err := run(t, "ci", "init", "--management", exOIDC, "-f", exOIDC, "--user", exUser, "--no-service-account",
+		"--management-kubeconfig", "/m", "--repo", "o/r", "--env", "deploy", "--kubeconfig-out", filepath.Join(t.TempDir(), "k"), "--yes",
+		"--force-conflicts") // the seeded binding has the fake client's field manager, not init's
+	if err != nil {
+		t.Fatalf("%v\n%s", err, errOut)
+	}
+	// The ServiceAccount is dropped: first a binding with no subject (it is
+	// not rendered; the user is not bound yet), then the policy, then the user.
+	if strings.Join(order, ",") != "RoleBinding/0,ValidatingAdmissionPolicy/0,RoleBinding/1" {
+		t.Errorf("apply order = %v", order)
+	}
+}
+
+func TestCIInitRefusesAUserOfAnotherEnvironment(t *testing.T) {
+	withFakeManagement(t, capiCluster("default", "mgmt", "mgmt.example", 6443))
+	withFakeGH(t, &fakeGH{env: `{}`})
+	for _, user := range []string{"github:repo:example-org/gitops:pull_request", "github:repo:example-org/gitops:environment:deploy-prod"} {
+		_, _, err := run(t, "ci", "init", "--management", exOIDC, "-f", exOIDC, "--user", user, "--no-service-account",
+			"--management-kubeconfig", "/m", "--repo", "o/r", "--env", "deploy", "--kubeconfig-out", filepath.Join(t.TempDir(), "k"), "--yes")
+		if err == nil || !strings.Contains(err.Error(), "is not a job of environment deploy") {
+			t.Errorf("%s: got %v", user, err)
+		}
+	}
+}
+
+func TestCIAudience(t *testing.T) {
+	mgOIDC, err := config.Load(exOIDC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgPlain, err := config.Load(exMgmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := config.Parse([]byte(strings.Replace(mustRead(t, exOIDC), "https://token.actions.githubusercontent.com", "https://issuer.example", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		o    ciInitOptions
+		in   ciInputs
+		mg   *config.ClusterConfig
+		want string
+	}{
+		"default":    {in: ciInputs{users: []string{exUser}}, mg: mgOIDC, want: "hydra:mgmt"},
+		"given":      {o: ciInitOptions{audience: "hydra:mgmt"}, in: ciInputs{users: []string{exUser}}, mg: mgOIDC, want: "hydra:mgmt"},
+		"not listed": {o: ciInitOptions{audience: "other"}, in: ciInputs{users: []string{exUser}}, mg: mgOIDC, want: "!not one of"},
+		"no issuer":  {in: ciInputs{users: []string{exUser}}, mg: mgPlain, want: "!trust a token issuer"},
+		"no match":   {in: ciInputs{users: []string{"gitlab:x"}}, mg: mgOIDC, want: "!matches no authenticator"},
+		"not github": {in: ciInputs{users: []string{exUser}}, mg: other, want: "!GitHub Actions' tokens"},
+		"no users":   {mg: mgOIDC, want: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := ciAudience(&tc.o, &tc.in, tc.mg)
+			switch {
+			case strings.HasPrefix(tc.want, "!"):
+				if err == nil || !strings.Contains(err.Error(), tc.want[1:]) {
+					t.Errorf("want error %q, got %q, %v", tc.want[1:], got, err)
+				}
+			case err != nil || got != tc.want:
+				t.Errorf("want %q, got %q, %v", tc.want, got, err)
+			}
+		})
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

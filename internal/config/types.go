@@ -171,6 +171,47 @@ type ControlPlaneSpec struct {
 	// Schedulable removes the control-plane taint so workloads run on the
 	// control plane. Defaults to true when there are no node pools.
 	Schedulable *bool `json:"schedulable,omitempty"`
+	// Authentication adds token authenticators to the API server, rendered
+	// as its structured authentication configuration (--authentication-config,
+	// Kubernetes v1.34 or later). The API server reloads that file, but under
+	// Cluster API every change here is a control-plane spec change: it rolls
+	// every control-plane machine.
+	Authentication *AuthenticationSpec `json:"authentication,omitempty"`
+}
+
+// AuthenticationSpec configures how the API server authenticates bearer
+// tokens beyond its own ServiceAccount tokens and certificates.
+type AuthenticationSpec struct {
+	// JWT authenticators, each trusting one OIDC issuer: for example a CI
+	// system's workload identity tokens (GitHub Actions'), so that a deploy
+	// holds no stored credential (PET-106).
+	JWT []JWTAuthenticatorSpec `json:"jwt,omitempty"`
+}
+
+// JWTAuthenticatorSpec is one trusted issuer: a deliberately small subset of
+// the API server's JWTAuthenticator. No groups are ever taken from a token,
+// so a token can never add a group RBAC trusts.
+type JWTAuthenticatorSpec struct {
+	// Issuer is the issuer URL, https only; the API server fetches its
+	// discovery document and keys from there, so the control plane needs
+	// egress to it. Unreachable keys fail closed: token users are refused,
+	// certificates still work.
+	Issuer string `json:"issuer"`
+	// Audiences the token must carry one of. Each must name this cluster,
+	// so a token minted for another relying party, or another cluster
+	// trusting the same issuer, is refused here. Default hydra:<cluster>.
+	Audiences []string `json:"audiences,omitempty"`
+	// UsernameClaim is the claim whose value becomes the username. Default
+	// sub.
+	UsernameClaim string `json:"usernameClaim,omitempty"`
+	// UsernamePrefix is prepended to that value, so that a token's user can
+	// never collide with another authenticator's or a system: user. Required.
+	UsernamePrefix string `json:"usernamePrefix"`
+	// RequiredClaims must each be present with exactly this string value.
+	// An issuer such as GitHub's mints tokens for anyone who asks, so these
+	// are what restrict which tokens authenticate (repository_id, the
+	// workflow's job_workflow_ref, ...).
+	RequiredClaims map[string]string `json:"requiredClaims,omitempty"`
 }
 
 // NodePoolSpec is one MachineDeployment of workers.

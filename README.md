@@ -534,6 +534,94 @@ revokes it, and running `init` again issues and stores a new one.
 example after a cluster was dropped). It only warns: server-side apply never removes objects, and
 deleting them is the person's call.
 
+### No stored credential: trust the CI system's OIDC tokens
+
+The ServiceAccount token above is long-lived: whoever reads the GitHub secret holds it until it is
+revoked. Instead, the management cluster's API server can trust the token GitHub Actions mints
+for each job. Then nothing is stored at all (PET-106).
+
+```yaml
+spec:
+  controlPlane:
+    authentication:
+      jwt:
+        - issuer: https://token.actions.githubusercontent.com
+          usernamePrefix: "github:"            # required; never system:
+          requiredClaims:                      # equality; these restrict which tokens authenticate
+            repository_id: "123456789"         # numeric ids: names can be re-registered
+            repository_owner_id: "987654321"
+            job_workflow_ref: my-org/my-gitops/.github/workflows/deploy.yaml@refs/heads/main
+            workflow_ref: my-org/my-gitops/.github/workflows/deploy.yaml@refs/heads/main
+          # audiences defaults to [hydra:<cluster>]; every audience must name the cluster
+```
+
+This renders as the API server's structured authentication configuration: a file on the control
+plane, passed with `--authentication-config` (Kubernetes v1.34 or later).
+
+- **Usernames:** a token's user is `usernamePrefix` + its `sub`. No groups, uid or extra are taken
+  from a token. GitHub's `sub` names the repository as `repo:owner/repo:…`, or, where the owner
+  opted into immutable subject claims, as `repo:owner@<owner id>/repo@<repo id>:…`. Read the real
+  value before binding: `kubectl auth whoami` from the workflow, or a dump of the token's claims.
+- **Restricting tokens:** GitHub mints tokens for any repository that asks, with any audience.
+  `requiredClaims` are what limit which tokens authenticate, so every authenticator needs some.
+  For GitHub's issuer, hydra requires:
+  - `repository_id` and `repository_owner_id`, as numeric ids;
+  - `job_workflow_ref` and `workflow_ref`, each `<owner>/<repo>/.github/workflows/<file>@refs/<ref>`.
+    `workflow_ref` names the workflow that started the run, which pins the caller of a reusable
+    workflow. A cluster-specific
+  audience (one that names the cluster as a whole word) stops a token meant for something else
+  being replayed.
+- **Refused issuer:** Kubernetes' own ServiceAccount issuer, which the API server rejects.
+- **Every change rolls the control plane.** The API server reloads the file, but under Cluster API
+  any change is a spec change. On a self-hosted management cluster that means an etcd backup and a
+  hand apply.
+- **The control plane needs HTTPS egress to the issuer** for its signing keys. If it can't reach
+  them, token users are refused and certificates still work.
+
+Then bind the user and write CI's kubeconfig:
+
+```bash
+hydra ci render --management mgmt.yaml -f ... --user github:repo:my-org/my-gitops:environment:deploy \
+  [--no-service-account] -o ci/access.yaml
+hydra ci init ... --user github:repo:my-org/my-gitops:environment:deploy \
+  [--no-service-account] --kubeconfig-out ci/mgmt.kubeconfig
+```
+
+- **What `--user` checks:** that the user starts with one of the management cluster's
+  `usernamePrefix`es, so only that issuer's tokens can yield it.
+- **Migrating:** without `--no-service-account`, render binds both the ServiceAccount and the user.
+  Drop the ServiceAccount once CI runs as the user, then delete its token Secret to revoke it.
+- **What `init` writes for a user:** a kubeconfig with the server and CA, and `hydra ci token` as
+  its credential plugin. It holds no credential, so commit it.
+- **`init` and GitHub environments:** `init` writes kubeconfigs for GitHub Actions' tokens only, for
+  one issuer's users per run. Every `--user` must be the subject of a job in `--env`, ending in
+  `:environment:<env>`. Otherwise the environment's branch policy, which `init` checks, wouldn't
+  restrict who gets the token. For several issuers, render once with every `--user` and apply it.
+- **What `init`'s check proves, and when it binds:** a matching job's token is the credential, and
+  it exists already, so `init` binds the user's rights only once the guard is proven.
+  - It applies the namespaces, then the bindings shrunk to the subjects that are already bound and
+    still rendered, so an identity being dropped loses its rights before the policy stops matching
+    it. Then it applies everything else.
+  - It impersonates the user with `system:masters`; the policy, matching on the username, still
+    applies and must deny.
+  - Only then does it apply the bindings, and probe again as a token arrives, with
+    `system:authenticated` only.
+
+  That proves RBAC and the policy, not the token path; the first CI run proves that.
+- **The leftover ServiceAccount:** with `--no-service-account`, `init` warns when the old
+  ServiceAccount still exists. Its token still authenticates until you delete it.
+
+`hydra ci token --audience hydra:<cluster>` runs inside the job, which needs
+`permissions: id-token: write`. It asks GitHub for the job's token and prints it as an
+`ExecCredential` that expires a minute before the token does, so client-go fetches a fresh one
+during long waits.
+
+`make e2e-oidc` proves all of this on kind in GitHub Actions:
+- the API server runs with the configuration hydra renders;
+- the job's own token authenticates through `hydra ci token`;
+- the user gets exactly the rights render binds;
+- a token for another audience is refused.
+
 What the policy does not cover (the same as the hand-kept policy it replaces, tracked as
 follow-ups):
 

@@ -161,6 +161,7 @@ func (c *ClusterConfig) applyDefaults() {
 	if s.Image.Bootstrap == "" {
 		s.Image.Bootstrap = BootstrapPackages
 	}
+	c.defaultAuthentication()
 	n := &s.Network
 	if n.PodCIDR == "" {
 		n.PodCIDR = DefaultPodCIDR
@@ -268,6 +269,7 @@ func (c *ClusterConfig) Validate() error {
 	c.validateNetwork(&errs)
 	c.validateMachines(&errs)
 	c.validateAddons(&errs)
+	c.validateAuthentication(&errs)
 	return errs.err()
 }
 
