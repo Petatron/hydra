@@ -1,0 +1,224 @@
+# Rendered by `hydra ci render`. Do not edit it by hand: change the clusters'
+# hydra.yaml files and render it again. The output depends only on those
+# files and the hydra version, so a check can diff it against a fresh render.
+#
+# Apply it to the management cluster {{ .Protected }} by hand, never through
+# a sync tool. `hydra ci init` applies it, after showing it and asking, and
+# stores the identity's kubeconfig as a GitHub environment secret.
+#
+# The identity a CI deploy runs `hydra cluster plan` and `hydra cluster apply`
+# as. It has what those two commands need for the clusters rendered here, and
+# nothing else:
+#
+# - The Cluster API, Hydra, kubeadm and CAAPH objects hydra renders, prunes or
+#   reads, in the clusters' namespaces only. `plan` needs the same write verbs
+#   as `apply`: it is a server-side dry-run apply, and Kubernetes authorizes a
+#   dry run like the real write.
+# - Delete only on what apply prunes by default: superseded machine and
+#   bootstrap templates, and the proxies of unprotected addons. Never on
+#   Clusters, control planes, MachineDeployments or health checks.
+# - The clusters' Namespaces themselves, get and patch: apply server-side
+#   applies a cluster's namespace before its objects.
+# - Secrets: get, by name only. Each cluster's kubeconfig (apply's wait) and
+#   hypervisor credentials, when it names a hypervisor (apply's check, a full
+#   Get: this hands CI the hypervisor's client key). Never the management
+#   cluster's own: {{ .Protected }} is plan-only, and plan does not read them.
+#
+# What RBAC cannot express: this identity can rewrite any rendered cluster's
+# objects, and changing a control plane or bootstrap template is root on that
+# cluster's nodes. It is admin of the workload clusters by design: deploying
+# them is its job. The policy, applied first, keeps it from *writing* anything of
+# {{ .Protected }}'s (dry runs, which plan makes, still pass), from giving a
+# cluster {{ .Protected }}'s control-plane address, and from creating an addon
+# proxy that selects any cluster but its own.
+---
+# First, so that an apply stopping part way never leaves the identity below
+# with rights and no policy. The API server takes a moment to enforce a new
+# or changed policy; `hydra ci init` waits for that before storing the token. CI may plan {{ .Protected }} (dry runs) but
+# never change it: the management cluster is applied by hand, after an etcd
+# backup.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .PolicyName }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - cluster.x-k8s.io
+          - controlplane.cluster.x-k8s.io
+          - bootstrap.cluster.x-k8s.io
+          - infrastructure.cluster.x-k8s.io
+          - addons.cluster.x-k8s.io
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["*/*"]  # every resource and subresource, should RBAC ever grant one
+  matchConditions:
+    - name: hydra-ci-only
+      expression: {{ q (printf "request.userInfo.username == %s" (cel .Username)) }}
+    - name: real-writes-only
+      expression: '!request.dryRun'
+  variables:
+    - name: protected
+      expression: {{ q (cel .Protected) }}
+    # The management cluster's control-plane address, from its hydra.yaml
+    # (spec.network.controlPlaneEndpoint).
+    - name: protectedEndpoint
+      expression: {{ q (cel .ProtectedEndpoint) }}
+    # Objects are the management cluster's by hydra's label, Cluster API's
+    # label, spec.clusterName, or their name (pre-hydra leftovers carry no
+    # label). `object` is null on DELETE, so the old object is checked too.
+    - name: touchesProtected
+      expression: >-
+        [object, oldObject].exists(o, o != null && (
+          o.metadata.name == variables.protected ||
+          o.metadata.name.startsWith(variables.protected + '-') ||
+          (has(o.metadata.labels) && (
+            ('hydra.io/cluster' in o.metadata.labels && o.metadata.labels['hydra.io/cluster'] == variables.protected) ||
+            ('cluster.x-k8s.io/cluster-name' in o.metadata.labels && o.metadata.labels['cluster.x-k8s.io/cluster-name'] == variables.protected))) ||
+          (has(o.spec) && has(o.spec.clusterName) && o.spec.clusterName == variables.protected)))
+  validations:
+    - expression: '!variables.touchesProtected'
+      message: hydra CI may plan {{ .Protected }} but never change it; apply {{ .Protected }} by hand after an etcd backup
+    # A mistaken controlPlaneEndpoint must not be the management cluster's
+    # address (kube-vip would contest its API). This catches a mistake, not
+    # someone holding the token: kube-vip's own manifest or a node command can
+    # still announce the address on a shared network.
+    - expression: >-
+        object == null || !has(object.spec) || !has(object.spec.controlPlaneEndpoint) ||
+        !has(object.spec.controlPlaneEndpoint.host) ||
+        object.spec.controlPlaneEndpoint.host != variables.protectedEndpoint
+      message: hydra CI may not give a cluster {{ .Protected }}'s control-plane address
+    # An addon proxy selects only its own cluster, the way hydra renders one:
+    # exactly one matchLabels entry, keyed cni.hydra.io/cilium or
+    # hydra.io/cluster, whose value is the proxy's own hydra.io/cluster label.
+    # Checked on the proxy before and after the write: deleting a proxy, or
+    # re-pointing it, uninstalls its chart from the clusters it selected, so
+    # CI may delete or change only a proxy of that shape.
+    - expression: >-
+        [object, oldObject].all(o, o == null || o.kind != 'HelmChartProxy' || (
+          has(o.metadata.labels) && 'hydra.io/cluster' in o.metadata.labels &&
+          o.metadata.labels['hydra.io/cluster'] != '' &&
+          has(o.spec.clusterSelector) && has(o.spec.clusterSelector.matchLabels) &&
+          size(o.spec.clusterSelector.matchLabels) == 1 &&
+          (!has(o.spec.clusterSelector.matchExpressions) || size(o.spec.clusterSelector.matchExpressions) == 0) &&
+          o.spec.clusterSelector.matchLabels.all(k,
+            (k == 'cni.hydra.io/cilium' || k == 'hydra.io/cluster') &&
+            o.spec.clusterSelector.matchLabels[k] == o.metadata.labels['hydra.io/cluster'])))
+      message: hydra CI may create, change or delete an addon proxy only for its own cluster (one matchLabels entry, cni.hydra.io/cilium or hydra.io/cluster, equal to its hydra.io/cluster label)
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .PolicyName }}
+spec:
+  policyName: {{ .PolicyName }}
+  validationActions: ["Deny"]
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .AccessNamespace }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .ServiceAccount }}
+  namespace: {{ .AccessNamespace }}
+---
+# A long-lived token. Deleting this Secret revokes it; applying this file
+# again makes a new one.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .TokenSecret }}
+  namespace: {{ .AccessNamespace }}
+  annotations:
+    kubernetes.io/service-account.name: {{ .ServiceAccount }}
+type: kubernetes.io/service-account-token
+{{- range .Namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.ServiceAccount }}
+  namespace: {{ .Name }}
+rules:
+  - apiGroups: ["cluster.x-k8s.io"]
+    resources: ["clusters", "machinedeployments", "machinehealthchecks"]
+    verbs: ["get", "list", "create", "patch", "update"]
+  - apiGroups: ["cluster.x-k8s.io"]
+    resources: ["machines", "machinesets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["controlplane.cluster.x-k8s.io"]
+    resources: ["kubeadmcontrolplanes"]
+    verbs: ["get", "list", "create", "patch", "update"]
+  - apiGroups: ["bootstrap.cluster.x-k8s.io"]
+    resources: ["kubeadmconfigtemplates"]
+    verbs: ["get", "list", "create", "patch", "update", "delete"]
+  - apiGroups: ["bootstrap.cluster.x-k8s.io"]
+    resources: ["kubeadmconfigs"]
+    verbs: ["get", "list"]
+  - apiGroups: ["infrastructure.cluster.x-k8s.io"]
+    resources: ["hydraclusters"]
+    verbs: ["get", "list", "create", "patch", "update"]
+  - apiGroups: ["infrastructure.cluster.x-k8s.io"]
+    resources: ["hydramachinetemplates"]
+    verbs: ["get", "list", "create", "patch", "update", "delete"]
+  - apiGroups: ["infrastructure.cluster.x-k8s.io"]
+    resources: ["hydramachines"]
+    verbs: ["get", "list"]
+  - apiGroups: ["addons.cluster.x-k8s.io"]
+    resources: ["helmchartproxies"]
+    verbs: ["get", "list", "create", "patch", "update", "delete"]
+  - apiGroups: ["addons.cluster.x-k8s.io"]
+    resources: ["helmreleaseproxies", "clusterresourcesets", "clusterresourcesetbindings"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list"]
+{{- if .Secrets }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ list .Secrets }}]
+    verbs: ["get"]
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.ServiceAccount }}
+  namespace: {{ .Name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $.ServiceAccount }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $.ServiceAccount }}
+    namespace: {{ $.AccessNamespace }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .ServiceAccount }}
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: [{{ list .NamespaceNames }}]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .ServiceAccount }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .ServiceAccount }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .ServiceAccount }}
+    namespace: {{ .AccessNamespace }}

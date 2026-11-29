@@ -26,7 +26,7 @@ test: ## Run unit and golden-file tests
 
 .PHONY: golden
 golden: ## Rewrite render golden files after an intended output change (review the diff!)
-	go test ./internal/render -update
+	go test ./internal/render ./internal/ciaccess -update
 
 .PHONY: cilium-check
 cilium-check: ## Render the Cilium chart with hydra's values at every allowed version (needs helm)
