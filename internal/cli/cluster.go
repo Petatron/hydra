@@ -75,6 +75,9 @@ type target struct {
 	// (which cluster it is). Never the --bastion copy pointed at 127.0.0.1:
 	// the self-hosted check compares its server with the cluster's endpoint.
 	kubeconfig []byte
+	// dialled is the kubeconfig the client connects with: kubeconfig, or its
+	// --bastion copy pointed at the tunnel.
+	dialled []byte
 	// tunnel is the --bastion tunnel, closed by Close.
 	tunnel tunnel
 	// out is where the tunnel's own messages go.
@@ -314,7 +317,7 @@ func manager(cmd *cobra.Command, kubeconfigPath, clusterName string) (*target, e
 	// The workload cluster's own API is read for its CNI's rollout; a
 	// self-hosted cluster is read through this connection (and its tunnel).
 	t := &target{m: &cluster.Manager{C: c, Out: cmd.ErrOrStderr(), Workload: cluster.ReachVia(kc, c)}, source: source, server: server,
-		bootstrapKind: kubeconfigPath == "", kubeconfig: kc, path: kubeconfigPath, tunnel: tun, out: cmd.ErrOrStderr()}
+		bootstrapKind: kubeconfigPath == "", kubeconfig: kc, dialled: connectWith, path: kubeconfigPath, tunnel: tun, out: cmd.ErrOrStderr()}
 	if tun != nil {
 		t.stopSignals = watchTunnel(tun, cmd.ErrOrStderr(), &t.reported, sig)
 		t.cancelOpen = cancelOpen

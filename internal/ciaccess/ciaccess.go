@@ -1,0 +1,253 @@
+// Package ciaccess renders the management-cluster access a CI deploy runs
+// with (PET-104): a ServiceAccount, the RBAC that `hydra cluster plan` and
+// `hydra cluster apply` need for a set of clusters, and an admission policy
+// that keeps the management cluster itself plan-only.
+//
+// Like package render it is a pure function of its input: the clusters'
+// hydra.yaml files, no cluster, no network, no clock. The Secret names it
+// grants and the address it protects come from those files, so they are
+// never copied by hand.
+package ciaccess
+
+import (
+	"bytes"
+	_ "embed"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"text/template"
+
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+
+	"github.com/Petatron/hydra/internal/config"
+)
+
+// The identity's fixed names. They are hydra's, not a site's: a site has one
+// CI identity per management cluster.
+const (
+	// AccessNamespace holds the ServiceAccount and its token.
+	AccessNamespace = "hydra-ci-access"
+	// ServiceAccount is the CI identity, and the name of its Roles and
+	// ClusterRole.
+	ServiceAccount = "hydra-ci"
+	// TokenSecret holds the ServiceAccount's long-lived token.
+	TokenSecret = "hydra-ci-token"
+	// PolicyName is the ValidatingAdmissionPolicy and its binding.
+	PolicyName = "hydra-ci-guard"
+)
+
+// Username is the identity as the API server sees it.
+func Username() string {
+	return "system:serviceaccount:" + AccessNamespace + ":" + ServiceAccount
+}
+
+// Input is what Render reads.
+type Input struct {
+	// Management is the management cluster's own hydra.yaml. Its name and
+	// control-plane address are what the policy protects; CI may plan it but
+	// never change it, and is never given its Secrets.
+	Management *config.ClusterConfig
+	// Clusters are every cluster CI deploys. Management may be among them,
+	// recognised by name: then CI may plan it (dry runs) in its namespace.
+	// Left out, CI gets no rights in the management cluster's namespace unless
+	// another cluster lives there.
+	Clusters []*config.ClusterConfig
+}
+
+var (
+	//go:embed templates/access.yaml.tmpl
+	accessTemplate string
+
+	tmpl = template.Must(template.New("access").
+		Funcs(template.FuncMap{"q": strconv.Quote, "cel": celString, "list": quotedList}).
+		Option("missingkey=error").
+		Parse(accessTemplate))
+)
+
+type namespace struct {
+	Name    string
+	Secrets []string
+}
+
+type data struct {
+	AccessNamespace   string
+	ServiceAccount    string
+	TokenSecret       string
+	PolicyName        string
+	Username          string
+	Protected         string
+	ProtectedEndpoint string
+	Namespaces        []namespace
+	NamespaceNames    []string
+}
+
+// Render returns the access manifest for in, or why it cannot be rendered.
+// Every reason is a configuration that CI could not deploy, or that the
+// policy would get wrong.
+func Render(in Input) ([]byte, error) {
+	d, err := build(in)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, d); err != nil {
+		return nil, fmt.Errorf("rendering CI access: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+func build(in Input) (*data, error) {
+	mg := in.Management
+	if mg == nil {
+		return nil, errors.New("no management cluster: its hydra.yaml names the cluster CI must never change")
+	}
+	if mg.Spec.Network.ControlPlaneEndpoint == "" {
+		return nil, fmt.Errorf("management cluster %s has no spec.network.controlPlaneEndpoint: the policy needs its address, so that no cluster CI deploys can take it", mg.Metadata.Name)
+	}
+	endpoint, _, err := config.SplitEndpoint(mg.Spec.Network.ControlPlaneEndpoint)
+	if err != nil {
+		return nil, fmt.Errorf("management cluster %s: spec.network.controlPlaneEndpoint: %w", mg.Metadata.Name, err)
+	}
+	if len(in.Clusters) == 0 {
+		return nil, errors.New("no clusters: give the hydra.yaml of every cluster CI deploys")
+	}
+
+	if err := checkNamespace(mg.Metadata.Name, mg.Metadata.Namespace); err != nil {
+		return nil, err
+	}
+	// A namespace is granted only when a cluster CI deploys lives there. The
+	// management cluster's is granted only when it is among Clusters: its Role
+	// is what authorizes plan's dry runs, and nothing else needs it.
+	secrets := map[string][]string{}
+	seen := map[string]string{}
+	planned := false
+	for _, c := range in.Clusters {
+		name, ns := c.Metadata.Name, c.Metadata.Namespace
+		if prev, dup := seen[name]; dup {
+			return nil, fmt.Errorf("cluster %s is given twice (namespaces %s and %s): hydra labels a cluster's objects by name, so names must be unique", name, prev, ns)
+		}
+		seen[name] = ns
+		if err := checkNamespace(name, ns); err != nil {
+			return nil, err
+		}
+		if name == mg.Metadata.Name {
+			if ns != mg.Metadata.Namespace {
+				return nil, fmt.Errorf("cluster %s/%s has the management cluster's name but not its namespace (%s)", ns, name, mg.Metadata.Namespace)
+			}
+			if !reflect.DeepEqual(*c, *mg) {
+				return nil, fmt.Errorf("the -f file for cluster %s differs from the --management file: give the same hydra.yaml for both, so the cluster CI plans is the one the policy protects", name)
+			}
+			planned = true
+			if _, ok := secrets[ns]; !ok {
+				secrets[ns] = nil
+			}
+			continue // planned, never written; its Secrets are never granted
+		}
+		if strings.HasPrefix(name, mg.Metadata.Name+"-") {
+			return nil, fmt.Errorf("cluster %s: names starting %q are the management cluster's to the policy (pre-hydra objects carry no label), so CI could never apply it; rename the cluster", name, mg.Metadata.Name+"-")
+		}
+		if ep := c.Spec.Network.ControlPlaneEndpoint; ep != "" {
+			if host, _, err := config.SplitEndpoint(ep); err == nil && host == endpoint {
+				return nil, fmt.Errorf("cluster %s: its controlPlaneEndpoint %s is the management cluster's address; the policy refuses it, and kube-vip would contest the management API", name, host)
+			}
+		}
+		s := append(secrets[ns], name+"-kubeconfig")
+		if h := c.Spec.Hypervisor; h != nil && h.CredentialsSecretName != "" {
+			if err := checkCredentials(c, mg); err != nil {
+				return nil, err
+			}
+			s = append(s, h.CredentialsSecretName)
+		}
+		secrets[ns] = s
+	}
+	if _, shared := secrets[mg.Metadata.Namespace]; shared && !planned {
+		return nil, fmt.Errorf("namespace %s holds the management cluster %s and a cluster CI deploys, so CI would get write rights beside the management cluster without planning it: give the management cluster's hydra.yaml with -f too, or move the other cluster to a namespace of its own", mg.Metadata.Namespace, mg.Metadata.Name)
+	}
+	d := &data{
+		AccessNamespace:   AccessNamespace,
+		ServiceAccount:    ServiceAccount,
+		TokenSecret:       TokenSecret,
+		PolicyName:        PolicyName,
+		Username:          Username(),
+		Protected:         mg.Metadata.Name,
+		ProtectedEndpoint: endpoint,
+	}
+	for ns, s := range secrets {
+		slices.Sort(s)
+		d.Namespaces = append(d.Namespaces, namespace{Name: ns, Secrets: slices.Compact(s)})
+		d.NamespaceNames = append(d.NamespaceNames, ns)
+	}
+	slices.SortFunc(d.Namespaces, func(a, b namespace) int { return strings.Compare(a.Name, b.Name) })
+	slices.Sort(d.NamespaceNames)
+	return d, nil
+}
+
+// checkNamespace refuses namespaces CI must never be granted rights in: the
+// cluster's own system namespaces, and the one holding CI's token.
+func checkNamespace(name, ns string) error {
+	if ns == AccessNamespace || strings.HasPrefix(ns, "kube-") {
+		return fmt.Errorf("cluster %s is in namespace %s: CI would get write and Secret rights there; hydra never grants them in %s or kube-*", name, ns, AccessNamespace)
+	}
+	return nil
+}
+
+// checkCredentials refuses a hypervisor credentials Secret name that would
+// grant CI one of the management cluster's Secrets (its kubeconfig, CA and
+// the rest Cluster API names after it, or its own hypervisor credentials), or
+// any cluster's kubeconfig. The name comes from hydra.yaml, so a mistaken or
+// hostile file must not widen what CI may read.
+func checkCredentials(c, mg *config.ClusterConfig) error {
+	cred, prefix := c.Spec.Hypervisor.CredentialsSecretName, mg.Metadata.Name+"-"
+	why := ""
+	switch {
+	case strings.HasPrefix(cred, prefix):
+		why = fmt.Sprintf("names starting %q are the management cluster's Secrets", prefix)
+	case strings.HasSuffix(cred, "-kubeconfig"):
+		why = "a <cluster>-kubeconfig Secret is a cluster's admin credentials"
+	case c.Metadata.Namespace == mg.Metadata.Namespace && mg.Spec.Hypervisor != nil && cred == mg.Spec.Hypervisor.CredentialsSecretName:
+		why = "it is the management cluster's own hypervisor credentials Secret"
+	default:
+		return nil
+	}
+	return fmt.Errorf("cluster %s: spec.hypervisor.credentialsSecretName %q cannot be granted to CI: %s. Give the cluster its own credentials Secret", c.Metadata.Name, cred, why)
+}
+
+// celString is s as a CEL string literal. Its inputs are DNS names, IPv4
+// addresses and a ServiceAccount username, which hold no quote or backslash;
+// anything else is refused at render time rather than escaped.
+func celString(s string) (string, error) {
+	if strings.ContainsAny(s, `'"\`+"\n") {
+		return "", fmt.Errorf("%q cannot be written into the policy", s)
+	}
+	return "'" + s + "'", nil
+}
+
+// quotedList is a YAML flow-sequence body of double-quoted strings.
+func quotedList(items []string) string {
+	q := make([]string, len(items))
+	for i, s := range items {
+		q[i] = strconv.Quote(s)
+	}
+	return strings.Join(q, ", ")
+}
+
+// Kubeconfig builds the CI identity's kubeconfig from its token Secret's data
+// (ca.crt and token) and the management API's URL. The result holds the
+// token: callers hand it straight to where it is stored, never to output.
+func Kubeconfig(server string, data map[string][]byte) ([]byte, error) {
+	ca, token := data["ca.crt"], data["token"]
+	if len(ca) == 0 || len(token) == 0 {
+		return nil, fmt.Errorf("the token Secret %s/%s holds no token yet (the token controller fills it in)", AccessNamespace, TokenSecret)
+	}
+	const name = "hydra-ci"
+	cfg := clientcmdapi.NewConfig()
+	cfg.Clusters["management"] = &clientcmdapi.Cluster{Server: server, CertificateAuthorityData: ca}
+	cfg.AuthInfos[name] = &clientcmdapi.AuthInfo{Token: string(token)}
+	cfg.Contexts[name] = &clientcmdapi.Context{Cluster: "management", AuthInfo: name}
+	cfg.CurrentContext = name
+	return clientcmd.Write(*cfg)
+}

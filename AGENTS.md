@@ -33,6 +33,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 | `cni: hydra` through CAAPH (`spec.network.ciliumVersion`) | PET-100 | implemented, kind and CAPD e2e (hardware proof pending) |
 | `--bastion` (management API through an SSH jump host) | PET-102 | implemented; tunnel and TLS proven on hardware through `cp` |
 | `CNI ready` waits for Cilium's agents and operator to roll out (read through the workload kubeconfig) | PET-103 | implemented, CAPD e2e (hardware proof pending) |
+| `hydra ci render` / `ci init` (a CI deploy's management-cluster access, rendered from the clusters' hydra.yaml) | PET-104 | implemented; kind policy proof (live run pending) |
 
 ## Layout
 
@@ -49,6 +50,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 | `internal/validate/` | read-only host and hypervisor checks behind small interfaces (libvirt over TLS, TCP probes from this host or the kind node), faked in tests |
 | `internal/pivot/` | moving a cluster's management onto itself and back for teardown: locate, preflight, `clusterctl move`, verify, split evidence; a teardown record in kind (never moves back or unpauses on its own after a pivot) |
 | `internal/addons/cilium-values.yaml` | the **canonical Cilium values** for every Hydra cluster (PET-94), embedded and rendered into each `cni: hydra` cluster's Cilium HelmChartProxy (PET-100); Argo CD or a Helm release must use the same set. Per-cluster values are sentinels listed in its header. `hack/check-cilium.sh` renders the chart with them at every allowed version |
+| `internal/ciaccess/` | `hydra ci`: the CI deploy's ServiceAccount, RBAC and `hydra-ci-guard` admission policy, rendered from the clusters' hydra.yaml (Secret names, namespaces, the management cluster's name and address); `templates/access.yaml.tmpl`, golden-tested in `testdata/`. Never renders an empty Secret `resourceNames` (that grants every Secret) |
 | `internal/render/testdata/*.golden.yaml` | expected output for each file in `examples/` |
 | `examples/` | user-facing `hydra.yaml` examples; every one is golden-tested |
 

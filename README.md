@@ -451,6 +451,107 @@ them from a host that reaches the API, or through your own `ssh -L`.
   cluster from itself (a self-hosted management cluster), and then removes everything labelled
   for the cluster once Cluster API has torn down its machines. The credentials Secret is kept.
 
+## Deploy from CI: `hydra ci`
+
+A CI pipeline can plan `hydra.yaml` changes on pull requests and apply them on merge. It runs
+`hydra cluster plan` and `hydra cluster apply` as a ServiceAccount on the management cluster.
+`hydra ci` sets that identity up from the clusters' own `hydra.yaml` files, so nothing about them is
+copied by hand.
+
+```bash
+hydra ci render --management clusters/mgmt/hydra.yaml \
+  -f clusters/mgmt/hydra.yaml -f clusters/wl0/hydra.yaml -o ci/access.yaml
+```
+
+`render` prints:
+
+- the ServiceAccount and its token;
+- the RBAC that `plan` and `apply` need in the clusters' namespaces;
+- the admission policy `hydra-ci-guard`.
+
+Each piece is derived from the files:
+
+- **Secrets:** CI may read, by name only, each cluster's `<name>-kubeconfig`, and its
+  `spec.hypervisor.credentialsSecretName` when it names a hypervisor. It never gets the
+  management cluster's.
+- **Plan-only management cluster:** the policy lets CI plan the `--management` cluster (dry runs)
+  but refuses every real write to it.
+- **Its address:** the policy refuses any cluster that takes the management cluster's
+  `controlPlaneEndpoint`.
+- **Addon proxies:** CI may create, change or delete only a proxy that selects its own cluster.
+
+It contacts nothing, and the same files give the same output. A repository can commit the file and
+check it against a fresh render. `render` refuses:
+
+- a cluster named `<management>-*`, which the policy would never let CI apply;
+- a duplicate cluster name;
+- a cluster on the management cluster's address;
+- a `-f` file for the management cluster that differs from the `--management` file;
+- a cluster in the management cluster's namespace while the management cluster is left out of
+  `-f`, since that would grant write rights beside it without planning it;
+- a management cluster with no endpoint.
+
+```bash
+hydra ci init --management clusters/mgmt/hydra.yaml \
+  -f clusters/mgmt/hydra.yaml -f clusters/wl0/hydra.yaml \
+  --management-kubeconfig ./mgmt.kubeconfig \
+  --repo my-org/my-gitops --env deploy --secret MGMT_KUBECONFIG
+```
+
+`init` does the setup. It stops at the first failure, and every step is safe to repeat:
+
+1. Renders the same manifest.
+2. Checks that the GitHub environment exists and has a branch policy (`gh api`). It refuses
+   before changing anything when:
+   - the environment is missing;
+   - any branch's workflow could read the secret (`--allow-any-branch` overrides this);
+   - the management cluster's file is not among `-f`;
+   - the management kubeconfig does not reach the `--management` cluster itself.
+3. Lists the objects and asks before applying them (`--yes` skips the prompt).
+4. Server-side applies them one by one, exactly as listed: the policy, then each Namespace, then
+   the identity. `--force-conflicts` takes over a copy first applied with `kubectl`.
+5. Waits for the token, then proves with it that the API server enforces `hydra-ci-guard`. A new
+   policy takes a moment to load, and on kind one real write passed in that moment. The probe
+   creates, as the CI identity, a copy of the management cluster's live Cluster. The policy denies
+   it, or storage answers AlreadyExists, so nothing is written either way.
+6. Stores the identity's kubeconfig with `gh secret set`. The kubeconfig
+   goes on `gh`'s stdin, so the token is never printed, written to disk, or passed as an argument.
+   Its server is `https://<management endpoint>:6443` unless `--server` says how CI reaches the API.
+7. Prints a checklist of what it cannot do:
+   - the network path from the runner to the management API, which belongs to whoever runs that
+     path;
+   - the environment's branch policy, flagged loudly when there is none;
+   - a proving pull request.
+
+Re-running `init` with an unchanged policy changes nothing. When it changes the policy, the old
+version denies the probe as well, so the probe proves that a guard is enforced, not that the new
+rules are yet. The token already in GitHub is live while the new rules load, so change the policy
+when no deploy is running.
+`--bastion` works here too. The token is long-lived: deleting `hydra-ci-access/hydra-ci-token`
+revokes it, and running `init` again issues and stores a new one.
+
+`init` warns about a `hydra-ci` Role left in a namespace that none of the given clusters uses (for
+example after a cluster was dropped). It only warns: server-side apply never removes objects, and
+deleting them is the person's call.
+
+What the policy does not cover (the same as the hand-kept policy it replaces, tracked as
+follow-ups):
+
+- **Protection goes by name and label.** CI may still really create, in the management cluster's
+  namespace, objects whose references point at the management cluster's objects. An example is a
+  Cluster whose `controlPlaneRef` names the management cluster's control plane.
+- **The namespace can be patched.** CI may patch the Namespace objects of the namespaces it is
+  granted, the management cluster's included.
+- **Unlisted clusters are not protected.** A cluster that shares a granted namespace but is not
+  given with `-f` gets no protection from the policy.
+- **Endpoints compare as written.** A DNS name and the address it resolves to are different to the
+  policy.
+
+`render` grants the management cluster's namespace only when that cluster is among `-f`, which
+`init` requires, since plan needs it. A repository that does not plan the management cluster can
+give it a namespace of its own and leave it out of `-f`. CI then holds no rights in that
+namespace, which closes the first two gaps there.
+
 ## Upgrade Kubernetes
 
 ```bash
