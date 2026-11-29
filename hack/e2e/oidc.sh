@@ -147,31 +147,39 @@ for _ in 1 2 3 4 5 6; do # the API server fetches GitHub's keys in the backgroun
 done
 test -n "$user" || { cat "$work/whoami.err" >&2; exit 1; }
 echo "authenticated as $user"
-# GitHub's sub names the repository by name (repo:owner/repo:...) or, where
-# the owner opted into immutable subject claims, also by id
-# (repo:owner@<owner id>/repo@<repo id>:...). Either must be this repository.
-owner=${GITHUB_REPOSITORY%%/*}
-repo=${GITHUB_REPOSITORY#*/}
-case "$user" in
-  "github:repo:${GITHUB_REPOSITORY}:"*) ;;
-  "github:repo:${owner}@${owner_id}/${repo}@${repo_id}:"*) ;;
-  *) echo "want a user github:repo:${GITHUB_REPOSITORY}:... or github:repo:${owner}@${owner_id}/${repo}@${repo_id}:..., got $user" >&2; exit 1 ;;
-esac
+# Generic over how an owner's tokens name things: the user must be exactly
+# usernamePrefix + this token's own sub (whatever its format: GitHub writes
+# repo:owner/repo:... or, with immutable subject claims,
+# repo:owner@<id>/repo@<id>:...), and the token must be this repository's.
+# Only the two claims are read out of the token; the token is never printed.
+claims=$(hydra ci token --audience hydra:oidc-e2e | python3 -c '
+import base64, json, sys
+payload = json.load(sys.stdin)["status"]["token"].split(".")[1]
+claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+print(claims["sub"]); print(claims["repository"])')
+sub=$(echo "$claims" | sed -n 1p)
+token_repo=$(echo "$claims" | sed -n 2p)
+[ "$user" = "github:$sub" ] || { echo "want the user github:$sub (prefix + the token's sub), got $user" >&2; exit 1; }
+[ "$token_repo" = "$GITHUB_REPOSITORY" ] || { echo "the token is for $token_repo, not $GITHUB_REPOSITORY" >&2; exit 1; }
+echo "ok: the user is the prefix + the token's sub, for $token_repo"
 
 echo "--- hydra ci render --user binds it; it gets exactly CI's rights"
 hydra ci render --management "$cfg" -f "$cfg" --user "$user" --no-service-account >"$work/access.yaml"
 $admin apply -f "$work/access.yaml" >/dev/null
-check() { # want verb resource...
-  want=$1; shift
-  got=$($ci auth can-i "$@" 2>/dev/null || true)
-  [ "$got" = "$want" ] || { echo "can-i $*: want $want, got $got" >&2; exit 1; }
-  echo "ok: can-i $* = $got"
+# The token user asks the API server about itself (SelfSubjectAccessReview),
+# naming group and resource explicitly: no CRD needs to exist, and the answer
+# is RBAC's for exactly this identity.
+check() { # want verb group resource namespace
+  got=$(printf '{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","spec":{"resourceAttributes":{"verb":"%s","group":"%s","resource":"%s","namespace":"%s"}}}' "$2" "$3" "$4" "$5" |
+    $ci create --validate=false -f - -o jsonpath='{.status.allowed}')
+  [ "$got" = "$1" ] || { echo "$2 $3/$4 in $5: want allowed=$1, got $got" >&2; exit 1; }
+  echo "ok: $2 $3/$4 in $5: allowed=$got"
 }
-check yes list clusters.cluster.x-k8s.io -n default
-check yes patch kubeadmcontrolplanes.controlplane.cluster.x-k8s.io -n default
-check no delete clusters.cluster.x-k8s.io -n default
-check no get secrets -n default
-check no list pods -n kube-system
+check true list cluster.x-k8s.io clusters default
+check true patch controlplane.cluster.x-k8s.io kubeadmcontrolplanes default
+check false delete cluster.x-k8s.io clusters default
+check false get "" secrets default
+check false list "" pods kube-system
 
 echo "--- a token for another audience is refused"
 token_kubeconfig "$work/other.kubeconfig" hydra:another-cluster
