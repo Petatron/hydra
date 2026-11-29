@@ -20,7 +20,7 @@ var update = flag.Bool("update", false, "rewrite the golden files in testdata/")
 
 // examples are rendered against testdata/<name>.golden.yaml. The examples
 // directory is the user-facing documentation, so testing it keeps it true.
-var examples = []string{"hydra-mgmt", "workload-managed-network"}
+var examples = []string{"hydra-mgmt", "workload-managed-network", "management-ci-oidc"}
 
 func load(t *testing.T, path string) *config.ClusterConfig {
 	t.Helper()

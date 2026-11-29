@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -56,19 +57,23 @@ func newCICommand() *cobra.Command {
 		Use:   "ci",
 		Short: "Set up a CI deploy of hydra.yaml changes (plan on pull request, apply on merge)",
 	}
-	c.AddCommand(newCIRenderCommand(), newCIInitCommand())
+	c.AddCommand(newCIRenderCommand(), newCIInitCommand(), newCITokenCommand())
 	return c
 }
 
 // ciInputs are the flags render and init share.
 type ciInputs struct {
-	files      []string
-	management string
+	files            []string
+	management       string
+	users            []string
+	noServiceAccount bool
 }
 
 func (in *ciInputs) addFlags(c *cobra.Command) {
 	c.Flags().StringArrayVarP(&in.files, "file", "f", nil, "hydra.yaml of a cluster CI deploys; repeat for each (the management cluster's may be among them)")
 	c.Flags().StringVar(&in.management, "management", "", "hydra.yaml of the management cluster: CI may plan it but never change it")
+	c.Flags().StringArrayVar(&in.users, "user", nil, "token user CI authenticates as (usernamePrefix + claim of one of the management cluster's spec.controlPlane.authentication.jwt); repeatable")
+	c.Flags().BoolVar(&in.noServiceAccount, "no-service-account", false, "leave out the ServiceAccount and its long-lived token: CI authenticates as --user only")
 }
 
 // render loads the files and renders the access manifest.
@@ -91,7 +96,7 @@ func (in *ciInputs) render() ([]byte, *config.ClusterConfig, []*config.ClusterCo
 		}
 		clusters = append(clusters, c)
 	}
-	out, err := ciaccess.Render(ciaccess.Input{Management: mg, Clusters: clusters})
+	out, err := ciaccess.Render(ciaccess.Input{Management: mg, Clusters: clusters, Users: in.users, NoServiceAccount: in.noServiceAccount})
 	return out, mg, clusters, err
 }
 
@@ -135,6 +140,42 @@ committed copy can be checked against a fresh render.`,
 	return c
 }
 
+// tokenHTTPClient fetches the job's OIDC token; tests replace it.
+var tokenHTTPClient = http.DefaultClient
+
+func newCITokenCommand() *cobra.Command {
+	var audience string
+	c := &cobra.Command{
+		Use:   "token",
+		Short: "Print this GitHub Actions job's OIDC token as a kubectl exec credential",
+		Long: `token is a client-go exec credential plugin for a CI kubeconfig written by
+` + "`hydra ci init --user`" + `. Inside a GitHub Actions job with
+` + "`permissions: id-token: write`" + `, it asks GitHub for the job's OIDC token for
+--audience and prints it as an ExecCredential, expiring a minute before the
+token does so that client-go fetches a fresh one during long waits.
+
+Its output is a credential: kubectl and hydra read it; never run it by hand
+where the output is logged.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx, cancel := context.WithTimeout(contextOf(cmd), 30*time.Second)
+			defer cancel()
+			tok, err := ciaccess.FetchGitHubToken(ctx, tokenHTTPClient, os.Getenv(ciaccess.EnvTokenRequestURL), os.Getenv(ciaccess.EnvTokenRequestToken), audience)
+			if err != nil {
+				return err
+			}
+			out, err := ciaccess.ExecCredential(tok)
+			if err != nil {
+				return err
+			}
+			_, err = cmd.OutOrStdout().Write(append(out, '\n'))
+			return err
+		},
+	}
+	c.Flags().StringVar(&audience, "audience", "", "audience to request (the API server's authenticator's, e.g. hydra:<cluster>)")
+	return c
+}
+
 // ghRunner runs the GitHub CLI with stdin, returning its stdout. Tests
 // replace it. Its stderr goes to the user, never its stdin.
 var ghRunner = func(ctx context.Context, stdin []byte, errOut io.Writer, args ...string) ([]byte, error) {
@@ -154,6 +195,8 @@ type ciInitOptions struct {
 	yes            bool
 	forceConflicts bool
 	allowAnyBranch bool
+	audience       string
+	kubeconfigOut  string
 	timeout        time.Duration
 }
 
@@ -202,15 +245,22 @@ The kubeconfig's server is the management cluster's controlPlaneEndpoint
 	c.Flags().BoolVar(&o.yes, "yes", false, "apply without asking")
 	c.Flags().BoolVar(&o.forceConflicts, "force-conflicts", false, "take over fields another manager set differently (an access manifest first applied with kubectl)")
 	c.Flags().BoolVar(&o.allowAnyBranch, "allow-any-branch", false, "store the secret even though the environment has no branch policy (any branch's workflow could read it)")
+	c.Flags().StringVar(&o.audience, "audience", "", "with --user: the token audience the kubeconfig requests (default: the matching authenticator's only audience)")
+	c.Flags().StringVar(&o.kubeconfigOut, "kubeconfig-out", "", "with --user: write CI's kubeconfig here (server, CA and `hydra ci token`; no credential, so it can be committed)")
 	c.Flags().DurationVar(&o.timeout, "timeout", 2*time.Minute, "how long to wait for the token to be issued")
 	return c
 }
 
-func (o *ciInitOptions) validate() error {
+func (o *ciInitOptions) validate(in *ciInputs) error {
+	required := []struct{ name, v string }{{ciMgmtKubeconfigFlag, o.mgmtKubeconfig}, {ciRepoFlag, o.repo}, {ciEnvFlag, o.env}}
+	if !in.noServiceAccount {
+		required = append(required, struct{ name, v string }{ciSecretFlag, o.secret})
+	}
+	if len(in.users) > 0 {
+		required = append(required, struct{ name, v string }{"kubeconfig-out", o.kubeconfigOut})
+	}
 	var missing []string
-	for _, f := range []struct{ name, v string }{
-		{ciMgmtKubeconfigFlag, o.mgmtKubeconfig}, {ciRepoFlag, o.repo}, {ciEnvFlag, o.env}, {ciSecretFlag, o.secret},
-	} {
+	for _, f := range required {
 		if strings.TrimSpace(f.v) == "" {
 			missing = append(missing, "--"+f.name)
 		}
@@ -276,7 +326,7 @@ func readEnvironment(ctx context.Context, cmd *cobra.Command, o *ciInitOptions) 
 }
 
 func runCIInit(cmd *cobra.Command, in *ciInputs, o *ciInitOptions) error {
-	if err := o.validate(); err != nil {
+	if err := o.validate(in); err != nil {
 		return err
 	}
 	manifest, mg, clusters, err := in.render()
@@ -287,6 +337,10 @@ func runCIInit(cmd *cobra.Command, in *ciInputs, o *ciInitOptions) error {
 		return fmt.Errorf("give the management cluster's hydra.yaml with -f too: init proves the guard in its namespace, where CI must hold the rights plan uses (render alone can leave it out)")
 	}
 	server, err := ciServer(o, mg)
+	if err != nil {
+		return err
+	}
+	audience, err := ciAudience(o, in, mg)
 	if err != nil {
 		return err
 	}
@@ -323,27 +377,98 @@ func runCIInit(cmd *cobra.Command, in *ciInputs, o *ciInitOptions) error {
 			return err
 		}
 	}
-	if err := applyInOrder(ctx, t.m.C, objs, o.forceConflicts, errOut); err != nil {
+	// The bindings go last, and only once the guard is proven: a token
+	// user's credential is any matching job's token, which exists already,
+	// so its rights must not land while the policy may still be loading.
+	others, bindings := splitBindings(objs)
+	if err := applyInOrder(ctx, t.m.C, others, o.forceConflicts, errOut); err != nil {
 		return err
 	}
-	data, err := waitForToken(ctx, t.m.C, o.timeout, tokenPoll)
-	if err != nil {
+	// Before binding: impersonate each user with system:masters, which RBAC
+	// lets through while the policy, matching on the username, still
+	// applies. Denied means the guard is enforced for that user.
+	for _, u := range in.users {
+		if err := guardEnforcedAs(ctx, t, u, []string{"system:masters", "system:authenticated"}, mg, o.timeout, errOut); err != nil {
+			return fmt.Errorf("%w (the user's rights were not bound)", err)
+		}
+	}
+	if err := applyInOrder(ctx, t.m.C, bindings, o.forceConflicts, errOut); err != nil {
 		return err
 	}
-	if err := guardEnforced(ctx, t, data["token"], mg, o.timeout, errOut); err != nil {
-		return err
+	// After binding: as a token arrives (system:authenticated only), the
+	// user holds the rights and is still refused. The token path itself is
+	// proven only by the first CI run.
+	for _, u := range in.users {
+		if err := guardEnforcedAs(ctx, t, u, []string{"system:authenticated"}, mg, o.timeout, errOut); err != nil {
+			return err
+		}
 	}
-	kc, err := ciaccess.Kubeconfig(server, data)
-	if err != nil {
-		return err
+	if len(in.users) > 0 {
+		ca := cluster.KubeconfigCA(t.kubeconfig)
+		kc, err := ciaccess.ExecKubeconfig(server, ca, "hydra", audience)
+		if err != nil {
+			return fmt.Errorf("building CI's kubeconfig from %s: %w", t.source, err)
+		}
+		if err := os.WriteFile(o.kubeconfigOut, kc, 0o644); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(errOut, "wrote %s: CI's kubeconfig as %s (server %s, audience %s; no credential, commit it)\n", o.kubeconfigOut, strings.Join(in.users, ", "), server, audience)
 	}
-	if _, err := ghRunner(ctx, kc, errOut, "secret", "set", o.secret, "--env", o.env, "--repo", o.repo); err != nil {
-		return fmt.Errorf("storing the kubeconfig as secret %s of environment %s with gh: %w. The access is applied; rerun init to store it", o.secret, o.env, err)
+	if !in.noServiceAccount {
+		data, err := waitForToken(ctx, t.m.C, o.timeout, tokenPoll)
+		if err != nil {
+			return err
+		}
+		if err := guardEnforced(ctx, t, data["token"], mg, o.timeout, errOut); err != nil {
+			return err
+		}
+		kc, err := ciaccess.Kubeconfig(server, data)
+		if err != nil {
+			return err
+		}
+		if _, err := ghRunner(ctx, kc, errOut, "secret", "set", o.secret, "--env", o.env, "--repo", o.repo); err != nil {
+			return fmt.Errorf("storing the kubeconfig as secret %s of environment %s with gh: %w. The access is applied; rerun init to store it", o.secret, o.env, err)
+		}
+		_, _ = fmt.Fprintf(errOut, "stored the kubeconfig of %s (server %s) as secret %s of environment %s in %s\n", ciaccess.Username(), server, o.secret, o.env, o.repo)
 	}
 	warnStaleRoles(ctx, t, objs, errOut)
-	_, _ = fmt.Fprintf(errOut, "stored the kubeconfig of %s (server %s) as secret %s of environment %s in %s\n", ciaccess.Username(), server, o.secret, o.env, o.repo)
-	_, err = io.WriteString(cmd.OutOrStdout(), ciChecklist(o, server, env))
+	if in.noServiceAccount {
+		warnStaleServiceAccount(ctx, t, errOut)
+	}
+	_, err = io.WriteString(cmd.OutOrStdout(), ciChecklist(o, in, server, env))
 	return err
+}
+
+// splitBindings returns objs without their RoleBindings and
+// ClusterRoleBindings, then those, each in the given order.
+func splitBindings(objs []*unstructured.Unstructured) (others, bindings []*unstructured.Unstructured) {
+	for _, o := range objs {
+		if k := o.GetKind(); k == "RoleBinding" || k == "ClusterRoleBinding" {
+			bindings = append(bindings, o)
+		} else {
+			others = append(others, o)
+		}
+	}
+	return others, bindings
+}
+
+// warnStaleServiceAccount names a ServiceAccount left from before
+// --no-service-account. Server-side apply never deletes it: its long-lived
+// token still authenticates (as system:serviceaccounts), though the bindings
+// no longer name it and the policy no longer matches it. Revoking is the
+// person's call.
+func warnStaleServiceAccount(ctx context.Context, t *target, errOut io.Writer) {
+	var sa corev1.ServiceAccount
+	err := t.m.C.Get(ctx, client.ObjectKey{Namespace: ciaccess.AccessNamespace, Name: ciaccess.ServiceAccount}, &sa)
+	if apierrors.IsNotFound(err) {
+		return
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "warning: could not check for the old ServiceAccount %s/%s: %v\n", ciaccess.AccessNamespace, ciaccess.ServiceAccount, err)
+		return
+	}
+	_, _ = fmt.Fprintf(errOut, "warning: ServiceAccount %s/%s and its long-lived token still exist. They no longer hold CI's rights, but the token still authenticates. Once CI runs as the token user, revoke it and remove the stored copy:\n  %s delete namespace %s\n  gh secret delete <its secret> --env <environment> --repo <repo>\n",
+		ciaccess.AccessNamespace, ciaccess.ServiceAccount, t.kubectl(""), ciaccess.AccessNamespace)
 }
 
 // warnStaleRoles names the CI Roles left in namespaces this render no longer
@@ -463,6 +588,74 @@ func applyInOrder(ctx context.Context, c client.Client, objs []*unstructured.Uns
 	return nil
 }
 
+// ciAudience is the audience CI's kubeconfig requests a token for: --audience,
+// or the only audience of the management cluster's authenticator whose
+// prefix the first --user carries.
+func ciAudience(o *ciInitOptions, in *ciInputs, mg *config.ClusterConfig) (string, error) {
+	if len(in.users) == 0 {
+		return "", nil
+	}
+	a := mg.Spec.ControlPlane.Authentication
+	if a == nil {
+		return "", errors.New("--user needs the management cluster's hydra.yaml to trust a token issuer (spec.controlPlane.authentication)")
+	}
+	for _, j := range a.JWT {
+		if !strings.HasPrefix(in.users[0], j.UsernamePrefix) {
+			continue
+		}
+		// One kubeconfig requests one audience from one issuer: every user
+		// must come from this authenticator.
+		for _, u := range in.users[1:] {
+			if !strings.HasPrefix(u, j.UsernamePrefix) {
+				return "", fmt.Errorf("--user %s and %s come from different authenticators; init writes one kubeconfig, for one issuer: run it once per issuer", in.users[0], u)
+			}
+		}
+		if o.audience != "" {
+			if !slices.Contains(j.Audiences, o.audience) {
+				return "", fmt.Errorf("--audience %q is not one of the authenticator's audiences %q", o.audience, j.Audiences)
+			}
+			return o.audience, nil
+		}
+		if len(j.Audiences) != 1 {
+			return "", fmt.Errorf("the authenticator for %s lists several audiences %q: choose one with --audience", in.users[0], j.Audiences)
+		}
+		return j.Audiences[0], nil
+	}
+	return "", fmt.Errorf("--user %s matches no authenticator of the management cluster", in.users[0])
+}
+
+// guardEnforcedAs is guardEnforced for a token user, impersonated with groups:
+// with system:masters before its rights are bound (the policy alone), with
+// system:authenticated after (as a real token arrives). It proves RBAC and
+// the policy for that username, not the token path.
+var guardEnforcedAs = func(ctx context.Context, t *target, user string, groups []string, mg *config.ClusterConfig, timeout time.Duration, errOut io.Writer) error {
+	rc, err := clientcmd.RESTConfigFromKubeConfig(t.dialled)
+	if err != nil {
+		return err
+	}
+	rc.Impersonate = rest.ImpersonationConfig{UserName: user, Groups: groups}
+	c, err := client.New(rc, client.Options{})
+	if err != nil {
+		return err
+	}
+	live, err := liveCluster(ctx, t, mg)
+	if err != nil {
+		return err
+	}
+	return probeGuard(ctx, c, t.m.C, probeCopy(live), timeout, errOut)
+}
+
+// liveCluster reads the management cluster's Cluster, as admin.
+func liveCluster(ctx context.Context, t *target, mg *config.ClusterConfig) (*unstructured.Unstructured, error) {
+	live := &unstructured.Unstructured{}
+	live.SetAPIVersion("cluster.x-k8s.io/v1beta2")
+	live.SetKind("Cluster")
+	if err := t.m.C.Get(ctx, client.ObjectKey{Namespace: mg.Metadata.Namespace, Name: mg.Metadata.Name}, live); err != nil {
+		return nil, fmt.Errorf("reading Cluster %s/%s for the guard probe: %w", mg.Metadata.Namespace, mg.Metadata.Name, err)
+	}
+	return live, nil
+}
+
 // guardEnforced waits until the API server enforces hydra-ci-guard for the
 // CI identity, proven with its own token, before that token is stored
 // anywhere. A policy just created takes the API server a moment to load, and
@@ -479,11 +672,9 @@ func applyInOrder(ctx context.Context, c client.Client, objs []*unstructured.Uns
 // an already-loaded policy, the old one denies the probe too, and the new
 // rules may still be loading for a moment after init returns.
 var guardEnforced = func(ctx context.Context, t *target, token []byte, mg *config.ClusterConfig, timeout time.Duration, errOut io.Writer) error {
-	live := &unstructured.Unstructured{}
-	live.SetAPIVersion("cluster.x-k8s.io/v1beta2")
-	live.SetKind("Cluster")
-	if err := t.m.C.Get(ctx, client.ObjectKey{Namespace: mg.Metadata.Namespace, Name: mg.Metadata.Name}, live); err != nil {
-		return fmt.Errorf("reading Cluster %s/%s for the guard probe: %w", mg.Metadata.Namespace, mg.Metadata.Name, err)
+	live, err := liveCluster(ctx, t, mg)
+	if err != nil {
+		return err
 	}
 	rc, err := clientcmd.RESTConfigFromKubeConfig(t.dialled)
 	if err != nil {
@@ -554,21 +745,39 @@ func probeGuard(ctx context.Context, ci, admin client.Client, probe *unstructure
 
 // ciChecklist is what init cannot do: steps that belong to whoever owns the
 // network path and the repository's settings.
-func ciChecklist(o *ciInitOptions, server string, env *environment) string {
+func ciChecklist(o *ciInitOptions, in *ciInputs, server string, env *environment) string {
 	var b strings.Builder
-	b.WriteString("\nDone by hydra: the access is applied and its kubeconfig stored.\n\nStill to do, by a person:\n")
+	b.WriteString("\nDone by hydra: the access is applied")
+	if !in.noServiceAccount {
+		b.WriteString(", the ServiceAccount's kubeconfig stored")
+	}
+	if len(in.users) > 0 {
+		fmt.Fprintf(&b, ", the token users' kubeconfig written to %s", o.kubeconfigOut)
+	}
+	b.WriteString(".\n\nStill to do, by a person:\n")
 	fmt.Fprintf(&b, "  [ ] Network: the runner must reach %s and nothing else it does not need.\n"+
 		"      Whoever owns the path (a VPN or tailnet admin, a tunnel, a self-hosted runner) sets it up;\n"+
 		"      hydra does not. Check it with a run that holds no credentials.\n", server)
 	if env.noBranchPolicy() {
-		fmt.Fprintf(&b, "  [ ] Environment %s: NO BRANCH POLICY (stored anyway, --allow-any-branch). Any branch's workflow can read the secret.\n"+
+		fmt.Fprintf(&b, "  [ ] Environment %s: NO BRANCH POLICY (--allow-any-branch). Any branch's workflow can use it.\n"+
 			"      Restrict it to your default branch (Settings → Environments → %s).\n", o.env, o.env)
 	} else {
 		fmt.Fprintf(&b, "  [x] Environment %s has a branch policy; confirm it allows your default branch only.\n", o.env)
 	}
+	if len(in.users) > 0 {
+		fmt.Fprintf(&b, "  [ ] Commit %s. The workflow points KUBECONFIG at it, needs `permissions: id-token: write`,\n"+
+			"      and runs `hydra` from PATH. Its first run is the proof of the token path: init checked the\n"+
+			"      policy by impersonating the user, not GitHub's token or the API server's authenticator.\n", o.kubeconfigOut)
+	}
 	b.WriteString("  [ ] Prove it: open a pull request that changes only a comment in a workload cluster's hydra.yaml.\n" +
 		"      Expect a plan with no changes; merging it should apply nothing.\n")
-	fmt.Fprintf(&b, "  [ ] Revoking: delete Secret %s/%s on the management cluster; rerun init to issue a new token.\n",
-		ciaccess.AccessNamespace, ciaccess.TokenSecret)
+	if !in.noServiceAccount {
+		fmt.Fprintf(&b, "  [ ] Revoking the ServiceAccount: delete Secret %s/%s on the management cluster; rerun init to issue a new token.\n",
+			ciaccess.AccessNamespace, ciaccess.TokenSecret)
+	}
+	if len(in.users) > 0 {
+		b.WriteString("  [ ] Revoking a token user: delete its subject from the hydra-ci RoleBindings and ClusterRoleBinding\n" +
+			"      (render without that --user and apply), or remove the authenticator from the management cluster's hydra.yaml.\n")
+	}
 	return b.String()
 }

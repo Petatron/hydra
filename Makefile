@@ -63,6 +63,10 @@ test-version: ## Test hack/version.sh (parsing, tag ordering, bumping, metadata.
 e2e: ## Bootstrap a kind management cluster, dry-run every example, and apply and prune a cluster (needs Docker)
 	./hack/e2e/run.sh
 
+.PHONY: e2e-oidc
+e2e-oidc: ## kind API server with hydra's rendered authentication config; in GitHub Actions, the job's OIDC token authenticates through hydra ci token (needs Docker)
+	./hack/e2e/oidc.sh
+
 .PHONY: e2e-cilium
 e2e-cilium: ## CAPD cluster on kind: hydra's Cilium HelmChartProxy installs Cilium, then upgrades it (needs Docker)
 	./hack/e2e/cilium.sh

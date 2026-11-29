@@ -33,7 +33,8 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 | `cni: hydra` through CAAPH (`spec.network.ciliumVersion`) | PET-100 | implemented, kind and CAPD e2e (hardware proof pending) |
 | `--bastion` (management API through an SSH jump host) | PET-102 | implemented; tunnel and TLS proven on hardware through `cp` |
 | `CNI ready` waits for Cilium's agents and operator to roll out (read through the workload kubeconfig) | PET-103 | implemented, CAPD e2e (hardware proof pending) |
-| `hydra ci render` / `ci init` (a CI deploy's management-cluster access, rendered from the clusters' hydra.yaml) | PET-104 | implemented; kind policy proof (live run pending) |
+| `hydra ci render` / `ci init` (a CI deploy's management-cluster access, rendered from the clusters' hydra.yaml) | PET-104 | implemented; live on the reference management cluster |
+| `spec.controlPlane.authentication` (OIDC issuers for the API server), `ci render --user`, `ci token` | PET-106 | implemented; kind OIDC e2e in GitHub Actions (live rollout pending) |
 
 ## Layout
 
@@ -51,6 +52,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 | `internal/pivot/` | moving a cluster's management onto itself and back for teardown: locate, preflight, `clusterctl move`, verify, split evidence; a teardown record in kind (never moves back or unpauses on its own after a pivot) |
 | `internal/addons/cilium-values.yaml` | the **canonical Cilium values** for every Hydra cluster (PET-94), embedded and rendered into each `cni: hydra` cluster's Cilium HelmChartProxy (PET-100); Argo CD or a Helm release must use the same set. Per-cluster values are sentinels listed in its header. `hack/check-cilium.sh` renders the chart with them at every allowed version |
 | `internal/ciaccess/` | `hydra ci`: the CI deploy's ServiceAccount, RBAC and `hydra-ci-guard` admission policy, rendered from the clusters' hydra.yaml (Secret names, namespaces, the management cluster's name and address); `templates/access.yaml.tmpl`, golden-tested in `testdata/`. Never renders an empty Secret `resourceNames` (that grants every Secret) |
+| `hack/e2e/oidc.sh` | `make e2e-oidc`: kind API server with hydra's rendered authentication config (read back from the KCP by `hack/e2e/authconfig`); in GitHub Actions the job's own OIDC token authenticates through `hydra ci token` |
 | `internal/render/testdata/*.golden.yaml` | expected output for each file in `examples/` |
 | `examples/` | user-facing `hydra.yaml` examples; every one is golden-tested |
 

@@ -77,3 +77,28 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: make e2e-cilium
+
+  # A deploy with no stored credential (PET-106): a kind API server runs with
+  # the authentication configuration hydra renders, trusting GitHub Actions'
+  # OIDC tokens for this repository and workflow; this job's own token, via
+  # `hydra ci token`, must authenticate, get exactly the rights
+  # `hydra ci render --user` binds, and a token for another audience must be
+  # refused. See hack/e2e/oidc.sh. A fork's pull request gets no OIDC token,
+  # so it is skipped there.
+  oidc:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write
+    name: OIDC e2e (kind)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Run the OIDC e2e test
+        run: make e2e-oidc

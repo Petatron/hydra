@@ -1,0 +1,38 @@
+# A management cluster whose API server trusts GitHub Actions' OIDC tokens
+# (PET-106), so a CI deploy authenticates with the token GitHub mints for each
+# job instead of a stored credential. `hydra ci render --user` binds the
+# resulting username; `hydra ci token` is the kubeconfig's credential plugin.
+#
+# The API server reads the authenticator from a file the control plane
+# renders: adding or changing one rolls every control-plane machine. The
+# control plane needs HTTPS egress to the issuer for its signing keys; if it
+# cannot reach them, token users are refused and certificates still work.
+#
+# The username is usernamePrefix + the token's sub, for this example
+# github:repo:example-org/gitops:environment:deploy. requiredClaims are what
+# restrict which of GitHub's tokens authenticate: pin the repository and its
+# owner by their numeric ids (names can be re-registered) and the one workflow
+# allowed to deploy. Values here are placeholders, not defaults.
+apiVersion: hydra.io/v1alpha1
+kind: ClusterConfig
+metadata:
+  name: mgmt
+spec:
+  storagePool: vm-pool
+  image:
+    name: ubuntu-24.04-server-cloudimg-amd64.img
+  network:
+    controlPlaneEndpoint: 192.0.2.10
+    bridges: [br0]
+  controlPlane:
+    replicas: 3
+    authentication:
+      jwt:
+        - issuer: https://token.actions.githubusercontent.com
+          # audiences defaults to [hydra:mgmt]; a token for any other
+          # audience (another cluster, another relying party) is refused.
+          usernamePrefix: "github:"
+          requiredClaims:
+            repository_id: "100000001"
+            repository_owner_id: "100000002"
+            job_workflow_ref: example-org/gitops/.github/workflows/deploy.yaml@refs/heads/main
