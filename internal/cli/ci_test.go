@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/Petatron/hydra/internal/ciaccess"
+	"github.com/Petatron/hydra/internal/cluster"
 	"github.com/Petatron/hydra/internal/config"
 )
 
@@ -367,26 +368,36 @@ func TestProbeGuard(t *testing.T) {
 		replies []error
 		want    string
 		deleted bool
+		noUID   bool
 	}{
 		"enforced at once":        {replies: []error{denied}},
 		"enforced after a moment": {replies: []error{exists, exists, denied}},
 		"never enforced":          {replies: []error{exists}, want: "was not enforced within"},
 		"the write went through":  {replies: []error{nil}, want: "is not enforced", deleted: true},
+		"created, but no uid":     {replies: []error{nil}, want: "is not enforced", noUID: true},
 		"another error":           {replies: []error{apierrors.NewForbidden(schema.GroupResource{Resource: "clusters"}, "x", errors.New("rbac"))}, want: "checking that hydra-ci-guard is enforced"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			calls, deletes := 0, 0
 			s := runtime.NewScheme()
 			ci := interceptor.NewClient(fake.NewClientBuilder().WithScheme(s).Build(), interceptor.Funcs{
-				Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+				Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
 					r := tc.replies[min(calls, len(tc.replies)-1)]
 					calls++
+					if r == nil && !tc.noUID {
+						obj.SetUID("created-uid")
+					}
 					return r
 				},
 			})
 			admin := interceptor.NewClient(fake.NewClientBuilder().WithScheme(s).Build(), interceptor.Funcs{
-				Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+				Delete: func(_ context.Context, _ client.WithWatch, _ client.Object, opts ...client.DeleteOption) error {
 					deletes++
+					do := &client.DeleteOptions{}
+					do.ApplyOptions(opts)
+					if do.Preconditions == nil || do.Preconditions.UID == nil || *do.Preconditions.UID != "created-uid" {
+						t.Errorf("delete must be bound to the created object's UID: %+v", do.Preconditions)
+					}
 					return nil
 				},
 			})
@@ -432,5 +443,20 @@ func TestCIInitReportsAFailedStore(t *testing.T) {
 	}
 	if strings.Contains(err.Error()+errOut, testToken) {
 		t.Error("the token must never be printed")
+	}
+}
+
+// Through --bastion, the printed command's kubeconfig is not routable from
+// here once the tunnel is closed: the warning says so.
+func TestStaleRoleWarningIsBastionAware(t *testing.T) {
+	stale := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Namespace: "old-team", Name: ciaccess.ServiceAccount}}
+	c := withFakeManagement(t, stale)
+	for _, tun := range []tunnel{nil, &fakeTunnel{done: make(chan struct{})}} {
+		var out strings.Builder
+		tg := &target{m: &cluster.Manager{C: c}, path: "/m.kubeconfig", tunnel: tun}
+		warnStaleRoles(t.Context(), tg, nil, &out)
+		if got := strings.Contains(out.String(), "--bastion"); got != (tun != nil) {
+			t.Errorf("tunnel %v: bastion note = %v\n%s", tun != nil, got, out.String())
+		}
 	}
 }

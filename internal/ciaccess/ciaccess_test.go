@@ -170,7 +170,7 @@ func TestRenderNeverGrantsAllSecrets(t *testing.T) {
 // identity with rights and no policy.
 func TestRenderPutsThePolicyFirst(t *testing.T) {
 	mg := mustParse(t, mgmtDoc)
-	out, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{workload(t, "wl1", "default", "")}})
+	out, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{mg, workload(t, "wl1", "default", "")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,9 +210,32 @@ func TestRenderGrantsTheManagementNamespaceOnlyWhenPlanned(t *testing.T) {
 	}
 }
 
+// A cluster in the management cluster's namespace would give CI write rights
+// beside it: allowed only when the management cluster is planned too.
+func TestRenderRefusesTheManagementNamespaceUnplanned(t *testing.T) {
+	mg := mustParse(t, mgmtDoc)
+	if _, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{workload(t, "wl1", "default", "")}}); err == nil || !strings.Contains(err.Error(), "without planning it") {
+		t.Errorf("got %v", err)
+	}
+}
+
+// The -f file for the management cluster must be the --management file, so
+// the cluster CI plans is the one the policy protects.
+func TestRenderRefusesADifferentManagementFile(t *testing.T) {
+	mg := mustParse(t, mgmtDoc)
+	other := mustParse(t, strings.Replace(mgmtDoc, `"10.0.0.5:6443"`, `"10.0.0.6:6443"`, 1))
+	if _, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{other}}); err == nil || !strings.Contains(err.Error(), "differs from the --management file") {
+		t.Errorf("got %v", err)
+	}
+	same := mustParse(t, mgmtDoc) // parsed again: equal content, not the same pointer
+	if _, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{same}}); err != nil {
+		t.Errorf("the same file loaded twice must be accepted: %v", err)
+	}
+}
+
 func TestRenderTakesProtectedValuesFromManagement(t *testing.T) {
 	mg := mustParse(t, mgmtDoc)
-	out, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{workload(t, "wl1", "default", "")}})
+	out, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{mg, workload(t, "wl1", "default", "")}})
 	if err != nil {
 		t.Fatal(err)
 	}

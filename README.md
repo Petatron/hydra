@@ -486,6 +486,9 @@ check it against a fresh render. `render` refuses:
 - a cluster named `<management>-*`, which the policy would never let CI apply;
 - a duplicate cluster name;
 - a cluster on the management cluster's address;
+- a `-f` file for the management cluster that differs from the `--management` file;
+- a cluster in the management cluster's namespace while the management cluster is left out of
+  `-f`, since that would grant write rights beside it without planning it;
 - a management cluster with no endpoint.
 
 ```bash

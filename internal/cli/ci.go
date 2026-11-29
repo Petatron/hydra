@@ -363,10 +363,14 @@ func warnStaleRoles(ctx context.Context, t *target, objs []*unstructured.Unstruc
 		_, _ = fmt.Fprintf(errOut, "warning: could not look for CI Roles outside the rendered namespaces: %v\n", err)
 		return
 	}
+	viaBastion := ""
+	if t.tunnel != nil {
+		viaBastion = "  (that kubeconfig reaches the API only from where it is routable; this run went through --bastion, so run it through an SSH tunnel to the same host)\n"
+	}
 	for _, r := range roles.Items {
 		if r.Name == ciaccess.ServiceAccount && !rendered[r.Namespace] {
-			_, _ = fmt.Fprintf(errOut, "warning: Role and RoleBinding %s/%s still grant CI rights in a namespace none of the given clusters uses; if no cluster CI deploys lives there, delete them:\n  %s -n %s delete role,rolebinding %s\n",
-				r.Namespace, r.Name, t.kubectl(""), r.Namespace, r.Name)
+			_, _ = fmt.Fprintf(errOut, "warning: Role and RoleBinding %s/%s still grant CI rights in a namespace none of the given clusters uses; if no cluster CI deploys lives there, delete them:\n  %s -n %s delete role,rolebinding %s\n%s",
+				r.Namespace, r.Name, t.kubectl(""), r.Namespace, r.Name, viaBastion)
 		}
 	}
 }
@@ -518,13 +522,19 @@ func probeGuard(ctx context.Context, ci, admin client.Client, probe *unstructure
 	what := describeObject(probe.GetKind(), probe.GetNamespace(), probe.GetName())
 	waiting := false
 	for {
-		err := ci.Create(ctx, probe.DeepCopy())
+		attempt := probe.DeepCopy()
+		err := ci.Create(ctx, attempt)
 		switch {
 		case err != nil && strings.Contains(err.Error(), ciaccess.PolicyName):
 			return nil
 		case err == nil:
-			if derr := admin.Delete(context.WithoutCancel(ctx), probe.DeepCopy()); derr != nil && !apierrors.IsNotFound(derr) {
-				_, _ = fmt.Fprintf(errOut, "warning: could not delete the probe's copy of %s: %v\n", what, derr)
+			// Delete exactly the object CI created (its UID, which Create
+			// filled in), never one that replaced it meanwhile.
+			uid := attempt.GetUID()
+			if uid == "" {
+				_, _ = fmt.Fprintf(errOut, "warning: the probe created %s but the server returned no UID; not deleting it. Inspect it by hand\n", what)
+			} else if derr := admin.Delete(context.WithoutCancel(ctx), attempt, client.Preconditions{UID: &uid}); derr != nil && !apierrors.IsNotFound(derr) {
+				_, _ = fmt.Fprintf(errOut, "warning: could not delete the probe's copy of %s (uid %s): %v\n", what, uid, derr)
 			}
 			return fmt.Errorf("the CI identity created %s: %s is not enforced. Inspect the policy; nothing was stored", what, ciaccess.PolicyName)
 		case !apierrors.IsAlreadyExists(err) && ctx.Err() == nil:

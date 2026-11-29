@@ -14,6 +14,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -123,6 +124,7 @@ func build(in Input) (*data, error) {
 	// is what authorizes plan's dry runs, and nothing else needs it.
 	secrets := map[string][]string{}
 	seen := map[string]string{}
+	planned := false
 	for _, c := range in.Clusters {
 		name, ns := c.Metadata.Name, c.Metadata.Namespace
 		if prev, dup := seen[name]; dup {
@@ -136,6 +138,10 @@ func build(in Input) (*data, error) {
 			if ns != mg.Metadata.Namespace {
 				return nil, fmt.Errorf("cluster %s/%s has the management cluster's name but not its namespace (%s)", ns, name, mg.Metadata.Namespace)
 			}
+			if !reflect.DeepEqual(*c, *mg) {
+				return nil, fmt.Errorf("the -f file for cluster %s differs from the --management file: give the same hydra.yaml for both, so the cluster CI plans is the one the policy protects", name)
+			}
+			planned = true
 			if _, ok := secrets[ns]; !ok {
 				secrets[ns] = nil
 			}
@@ -157,6 +163,9 @@ func build(in Input) (*data, error) {
 			s = append(s, h.CredentialsSecretName)
 		}
 		secrets[ns] = s
+	}
+	if _, shared := secrets[mg.Metadata.Namespace]; shared && !planned {
+		return nil, fmt.Errorf("namespace %s holds the management cluster %s and a cluster CI deploys, so CI would get write rights beside the management cluster without planning it: give the management cluster's hydra.yaml with -f too, or move the other cluster to a namespace of its own", mg.Metadata.Namespace, mg.Metadata.Name)
 	}
 	d := &data{
 		AccessNamespace:   AccessNamespace,
