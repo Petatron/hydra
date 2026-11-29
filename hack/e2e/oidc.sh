@@ -147,9 +147,15 @@ for _ in 1 2 3 4 5 6; do # the API server fetches GitHub's keys in the backgroun
 done
 test -n "$user" || { cat "$work/whoami.err" >&2; exit 1; }
 echo "authenticated as $user"
+# GitHub's sub names the repository by name (repo:owner/repo:...) or, where
+# the owner opted into immutable subject claims, also by id
+# (repo:owner@<owner id>/repo@<repo id>:...). Either must be this repository.
+owner=${GITHUB_REPOSITORY%%/*}
+repo=${GITHUB_REPOSITORY#*/}
 case "$user" in
   "github:repo:${GITHUB_REPOSITORY}:"*) ;;
-  *) echo "want a user github:repo:${GITHUB_REPOSITORY}:..., got $user" >&2; exit 1 ;;
+  "github:repo:${owner}@${owner_id}/${repo}@${repo_id}:"*) ;;
+  *) echo "want a user github:repo:${GITHUB_REPOSITORY}:... or github:repo:${owner}@${owner_id}/${repo}@${repo_id}:..., got $user" >&2; exit 1 ;;
 esac
 
 echo "--- hydra ci render --user binds it; it gets exactly CI's rights"

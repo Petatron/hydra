@@ -558,7 +558,9 @@ This renders as the API server's structured authentication configuration: a file
 plane, passed with `--authentication-config` (Kubernetes v1.34 or later).
 
 - **Usernames:** a token's user is `usernamePrefix` + its `sub`. No groups, uid or extra are taken
-  from a token.
+  from a token. GitHub's `sub` names the repository as `repo:owner/repo:…`, or, where the owner
+  opted into immutable subject claims, as `repo:owner@<owner id>/repo@<repo id>:…`. Read the real
+  value before binding: `kubectl auth whoami` from the workflow, or a dump of the token's claims.
 - **Restricting tokens:** GitHub mints tokens for any repository that asks, with any audience.
   `requiredClaims` are what limit which tokens authenticate, so every authenticator needs some.
   For GitHub's issuer, hydra requires `repository_id`, `repository_owner_id` and a
