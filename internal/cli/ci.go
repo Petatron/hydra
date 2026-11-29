@@ -140,8 +140,14 @@ committed copy can be checked against a fresh render.`,
 	return c
 }
 
-// tokenHTTPClient fetches the job's OIDC token; tests replace it.
-var tokenHTTPClient = http.DefaultClient
+// tokenHTTPClient fetches the job's OIDC token; tests replace it. It never
+// follows a redirect, which would carry the request token elsewhere.
+var tokenHTTPClient = &http.Client{
+	Timeout: 30 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 func newCITokenCommand() *cobra.Command {
 	var audience string
@@ -344,6 +350,9 @@ func runCIInit(cmd *cobra.Command, in *ciInputs, o *ciInitOptions) error {
 	if err != nil {
 		return err
 	}
+	if err := checkUsersEnvironment(in.users, o.env); err != nil {
+		return err
+	}
 	objs, err := cluster.Objects(manifest)
 	if err != nil {
 		return err
@@ -377,10 +386,68 @@ func runCIInit(cmd *cobra.Command, in *ciInputs, o *ciInitOptions) error {
 			return err
 		}
 	}
-	// The bindings go last, and only once the guard is proven: a token
-	// user's credential is any matching job's token, which exists already,
-	// so its rights must not land while the policy may still be loading.
-	others, bindings := splitBindings(objs)
+	if err := applyGuarded(ctx, t, objs, in, o, mg, errOut); err != nil {
+		return err
+	}
+	if len(in.users) > 0 {
+		ca := cluster.KubeconfigCA(t.kubeconfig)
+		kc, err := ciaccess.ExecKubeconfig(server, ca, "hydra", audience)
+		if err != nil {
+			return fmt.Errorf("building CI's kubeconfig from %s: %w", t.source, err)
+		}
+		if err := os.WriteFile(o.kubeconfigOut, kc, 0o644); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(errOut, "wrote %s: CI's kubeconfig as %s (server %s, audience %s; no credential, commit it)\n", o.kubeconfigOut, strings.Join(in.users, ", "), server, audience)
+	}
+	if !in.noServiceAccount {
+		data, err := waitForToken(ctx, t.m.C, o.timeout, tokenPoll)
+		if err != nil {
+			return err
+		}
+		if err := guardEnforced(ctx, t, data["token"], mg, o.timeout, errOut); err != nil {
+			return fmt.Errorf("%w. The ServiceAccount's token was not stored", err)
+		}
+		kc, err := ciaccess.Kubeconfig(server, data)
+		if err != nil {
+			return err
+		}
+		if _, err := ghRunner(ctx, kc, errOut, "secret", "set", o.secret, "--env", o.env, "--repo", o.repo); err != nil {
+			return fmt.Errorf("storing the kubeconfig as secret %s of environment %s with gh: %w. The access is applied; rerun init to store it", o.secret, o.env, err)
+		}
+		_, _ = fmt.Fprintf(errOut, "stored the kubeconfig of %s (server %s) as secret %s of environment %s in %s\n", ciaccess.Username(), server, o.secret, o.env, o.repo)
+	}
+	warnStaleRoles(ctx, t, objs, errOut)
+	if in.noServiceAccount {
+		warnStaleServiceAccount(ctx, t, o, errOut)
+	}
+	_, err = io.WriteString(cmd.OutOrStdout(), ciChecklist(o, in, server, env))
+	return err
+}
+
+// applyGuarded applies the access in an order in which no identity ever
+// holds CI's rights unguarded, proving the guard for each token user before
+// binding it:
+//  1. Namespaces (the bindings below live in them).
+//  2. The bindings, shrunk to subjects already bound and still rendered:
+//     an identity this render drops loses its rights before the policy
+//     stops matching it, and nothing new is bound yet.
+//  3. Everything else, the narrowed or widened policy first.
+//  4. The guard proven for each token user, then the full bindings: a
+//     token user's credential is any matching job's token, which exists
+//     already, so its rights must not land before the guard.
+func applyGuarded(ctx context.Context, t *target, objs []*unstructured.Unstructured, in *ciInputs, o *ciInitOptions, mg *config.ClusterConfig, errOut io.Writer) error {
+	namespaces, others, bindings := splitForApply(objs)
+	if err := applyInOrder(ctx, t.m.C, namespaces, o.forceConflicts, errOut); err != nil {
+		return err
+	}
+	live, err := liveSubjects(ctx, t.m.C, bindings)
+	if err != nil {
+		return err
+	}
+	if err := applyInOrder(ctx, t.m.C, keepSubjects(bindings, live), o.forceConflicts, errOut); err != nil {
+		return err
+	}
 	if err := applyInOrder(ctx, t.m.C, others, o.forceConflicts, errOut); err != nil {
 		return err
 	}
@@ -400,56 +467,75 @@ func runCIInit(cmd *cobra.Command, in *ciInputs, o *ciInitOptions) error {
 	// proven only by the first CI run.
 	for _, u := range in.users {
 		if err := guardEnforcedAs(ctx, t, u, []string{"system:authenticated"}, mg, o.timeout, errOut); err != nil {
-			return err
+			// The guard was proven before binding; this is RBAC or the API
+			// server. The rights are bound, so say so.
+			return fmt.Errorf("%w. %s's rights ARE bound (the guard was proven before binding them); remove them by rendering without --user %s and running init again", err, u, u)
 		}
 	}
-	if len(in.users) > 0 {
-		ca := cluster.KubeconfigCA(t.kubeconfig)
-		kc, err := ciaccess.ExecKubeconfig(server, ca, "hydra", audience)
-		if err != nil {
-			return fmt.Errorf("building CI's kubeconfig from %s: %w", t.source, err)
-		}
-		if err := os.WriteFile(o.kubeconfigOut, kc, 0o644); err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintf(errOut, "wrote %s: CI's kubeconfig as %s (server %s, audience %s; no credential, commit it)\n", o.kubeconfigOut, strings.Join(in.users, ", "), server, audience)
-	}
-	if !in.noServiceAccount {
-		data, err := waitForToken(ctx, t.m.C, o.timeout, tokenPoll)
-		if err != nil {
-			return err
-		}
-		if err := guardEnforced(ctx, t, data["token"], mg, o.timeout, errOut); err != nil {
-			return err
-		}
-		kc, err := ciaccess.Kubeconfig(server, data)
-		if err != nil {
-			return err
-		}
-		if _, err := ghRunner(ctx, kc, errOut, "secret", "set", o.secret, "--env", o.env, "--repo", o.repo); err != nil {
-			return fmt.Errorf("storing the kubeconfig as secret %s of environment %s with gh: %w. The access is applied; rerun init to store it", o.secret, o.env, err)
-		}
-		_, _ = fmt.Fprintf(errOut, "stored the kubeconfig of %s (server %s) as secret %s of environment %s in %s\n", ciaccess.Username(), server, o.secret, o.env, o.repo)
-	}
-	warnStaleRoles(ctx, t, objs, errOut)
-	if in.noServiceAccount {
-		warnStaleServiceAccount(ctx, t, errOut)
-	}
-	_, err = io.WriteString(cmd.OutOrStdout(), ciChecklist(o, in, server, env))
-	return err
+	return nil
 }
 
-// splitBindings returns objs without their RoleBindings and
-// ClusterRoleBindings, then those, each in the given order.
-func splitBindings(objs []*unstructured.Unstructured) (others, bindings []*unstructured.Unstructured) {
+// splitForApply splits objs into Namespaces, the RoleBindings and
+// ClusterRoleBindings, and everything else, each in the given order.
+func splitForApply(objs []*unstructured.Unstructured) (namespaces, others, bindings []*unstructured.Unstructured) {
 	for _, o := range objs {
-		if k := o.GetKind(); k == "RoleBinding" || k == "ClusterRoleBinding" {
+		switch o.GetKind() {
+		case "Namespace":
+			namespaces = append(namespaces, o)
+		case "RoleBinding", "ClusterRoleBinding":
 			bindings = append(bindings, o)
-		} else {
+		default:
 			others = append(others, o)
 		}
 	}
-	return others, bindings
+	return namespaces, others, bindings
+}
+
+// subjectKey identifies an RBAC subject.
+func subjectKey(m map[string]any) string {
+	ns, _ := m["namespace"].(string)
+	return fmt.Sprint(m["kind"], "/", ns, "/", m["name"])
+}
+
+// liveSubjects are the subjects the live counterparts of bindings name now.
+func liveSubjects(ctx context.Context, c client.Client, bindings []*unstructured.Unstructured) (map[string]bool, error) {
+	live := map[string]bool{}
+	for _, b := range bindings {
+		cur := &unstructured.Unstructured{}
+		cur.SetGroupVersionKind(b.GroupVersionKind())
+		err := c.Get(ctx, client.ObjectKey{Namespace: b.GetNamespace(), Name: b.GetName()}, cur)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading %s: %w", describeObject(b.GetKind(), b.GetNamespace(), b.GetName()), err)
+		}
+		subjects, _, _ := unstructured.NestedSlice(cur.Object, "subjects")
+		for _, s := range subjects {
+			if m, ok := s.(map[string]any); ok {
+				live[subjectKey(m)] = true
+			}
+		}
+	}
+	return live, nil
+}
+
+// keepSubjects copies bindings, each with only the subjects in keep.
+func keepSubjects(bindings []*unstructured.Unstructured, keep map[string]bool) []*unstructured.Unstructured {
+	out := make([]*unstructured.Unstructured, 0, len(bindings))
+	for _, b := range bindings {
+		cp := b.DeepCopy()
+		subjects, _, _ := unstructured.NestedSlice(cp.Object, "subjects")
+		kept := []any{}
+		for _, s := range subjects {
+			if m, ok := s.(map[string]any); ok && keep[subjectKey(m)] {
+				kept = append(kept, s)
+			}
+		}
+		_ = unstructured.SetNestedSlice(cp.Object, kept, "subjects")
+		out = append(out, cp)
+	}
+	return out
 }
 
 // warnStaleServiceAccount names a ServiceAccount left from before
@@ -457,7 +543,7 @@ func splitBindings(objs []*unstructured.Unstructured) (others, bindings []*unstr
 // token still authenticates (as system:serviceaccounts), though the bindings
 // no longer name it and the policy no longer matches it. Revoking is the
 // person's call.
-func warnStaleServiceAccount(ctx context.Context, t *target, errOut io.Writer) {
+func warnStaleServiceAccount(ctx context.Context, t *target, o *ciInitOptions, errOut io.Writer) {
 	var sa corev1.ServiceAccount
 	err := t.m.C.Get(ctx, client.ObjectKey{Namespace: ciaccess.AccessNamespace, Name: ciaccess.ServiceAccount}, &sa)
 	if apierrors.IsNotFound(err) {
@@ -467,8 +553,21 @@ func warnStaleServiceAccount(ctx context.Context, t *target, errOut io.Writer) {
 		_, _ = fmt.Fprintf(errOut, "warning: could not check for the old ServiceAccount %s/%s: %v\n", ciaccess.AccessNamespace, ciaccess.ServiceAccount, err)
 		return
 	}
-	_, _ = fmt.Fprintf(errOut, "warning: ServiceAccount %s/%s and its long-lived token still exist. They no longer hold CI's rights, but the token still authenticates. Once CI runs as the token user, revoke it and remove the stored copy:\n  %s delete namespace %s\n  gh secret delete <its secret> --env <environment> --repo <repo>\n",
-		ciaccess.AccessNamespace, ciaccess.ServiceAccount, t.kubectl(""), ciaccess.AccessNamespace)
+	secret := o.secret
+	if secret == "" {
+		secret = "<the secret that holds its kubeconfig>"
+	}
+	_, _ = fmt.Fprintf(errOut, "warning: ServiceAccount %s/%s and its long-lived token still exist. They no longer hold CI's rights, but the token still authenticates. Once CI runs as the token user, revoke it and remove the stored copy:\n  %s delete namespace %s\n  gh secret delete %s --env %s --repo %s\n%s",
+		ciaccess.AccessNamespace, ciaccess.ServiceAccount, t.kubectl(""), ciaccess.AccessNamespace, secret, o.env, o.repo, bastionNote(t))
+}
+
+// bastionNote says that a printed kubectl command needs a tunnel, when this
+// run reached the API through --bastion.
+func bastionNote(t *target) string {
+	if t.tunnel == nil {
+		return ""
+	}
+	return "  (that kubeconfig reaches the API only from where it is routable; this run went through --bastion, so run it through an SSH tunnel to the same host)\n"
 }
 
 // warnStaleRoles names the CI Roles left in namespaces this render no longer
@@ -488,10 +587,7 @@ func warnStaleRoles(ctx context.Context, t *target, objs []*unstructured.Unstruc
 		_, _ = fmt.Fprintf(errOut, "warning: could not look for CI Roles outside the rendered namespaces: %v\n", err)
 		return
 	}
-	viaBastion := ""
-	if t.tunnel != nil {
-		viaBastion = "  (that kubeconfig reaches the API only from where it is routable; this run went through --bastion, so run it through an SSH tunnel to the same host)\n"
-	}
+	viaBastion := bastionNote(t)
 	for _, r := range roles.Items {
 		if r.Name == ciaccess.ServiceAccount && !rendered[r.Namespace] {
 			_, _ = fmt.Fprintf(errOut, "warning: Role and RoleBinding %s/%s still grant CI rights in a namespace none of the given clusters uses; if no cluster CI deploys lives there, delete them:\n  %s -n %s delete role,rolebinding %s\n%s",
@@ -588,6 +684,19 @@ func applyInOrder(ctx context.Context, c client.Client, objs []*unstructured.Uns
 	return nil
 }
 
+// checkUsersEnvironment refuses a token user that is not the subject GitHub
+// gives a job of environment env. That subject is what makes the
+// environment's branch policy (checked before applying) cover the token:
+// with no stored secret, the policy restricts only jobs that run in it.
+func checkUsersEnvironment(users []string, env string) error {
+	for _, u := range users {
+		if !strings.HasSuffix(u, ":environment:"+env) {
+			return fmt.Errorf("--user %s is not a job of environment %s (its sub must end in :environment:%s), so that environment's branch policy would not restrict it. Bind the environment's subject, e.g. <prefix>repo:<owner>/<repo>:environment:%s", u, env, env, env)
+		}
+	}
+	return nil
+}
+
 // ciAudience is the audience CI's kubeconfig requests a token for: --audience,
 // or the only audience of the management cluster's authenticator whose
 // prefix the first --user carries.
@@ -603,11 +712,15 @@ func ciAudience(o *ciInitOptions, in *ciInputs, mg *config.ClusterConfig) (strin
 		if !strings.HasPrefix(in.users[0], j.UsernamePrefix) {
 			continue
 		}
+		// hydra ci token speaks GitHub Actions' token endpoint only.
+		if strings.TrimSuffix(j.Issuer, "/") != config.GitHubActionsIssuer {
+			return "", fmt.Errorf("--user %s comes from %s; init writes a kubeconfig for GitHub Actions' tokens (%s) only. For another issuer, bind the user with `hydra ci render --user` and apply it, and give CI a kubeconfig that fetches that issuer's token", in.users[0], j.Issuer, config.GitHubActionsIssuer)
+		}
 		// One kubeconfig requests one audience from one issuer: every user
 		// must come from this authenticator.
 		for _, u := range in.users[1:] {
 			if !strings.HasPrefix(u, j.UsernamePrefix) {
-				return "", fmt.Errorf("--user %s and %s come from different authenticators; init writes one kubeconfig, for one issuer: run it once per issuer", in.users[0], u)
+				return "", fmt.Errorf("--user %s and %s come from different authenticators; init manages one issuer's users. Running it again for another would replace these bindings: for several issuers, render once with every --user (`hydra ci render`) and apply that", in.users[0], u)
 			}
 		}
 		if o.audience != "" {
@@ -712,6 +825,7 @@ func probeGuard(ctx context.Context, ci, admin client.Client, probe *unstructure
 	defer cancel()
 	what := describeObject(probe.GetKind(), probe.GetNamespace(), probe.GetName())
 	waiting := false
+	var last error
 	for {
 		attempt := probe.DeepCopy()
 		err := ci.Create(ctx, attempt)
@@ -727,9 +841,13 @@ func probeGuard(ctx context.Context, ci, admin client.Client, probe *unstructure
 			} else if derr := admin.Delete(context.WithoutCancel(ctx), attempt, client.Preconditions{UID: &uid}); derr != nil && !apierrors.IsNotFound(derr) {
 				_, _ = fmt.Fprintf(errOut, "warning: could not delete the probe's copy of %s (uid %s): %v\n", what, uid, derr)
 			}
-			return fmt.Errorf("the CI identity created %s: %s is not enforced. Inspect the policy; nothing was stored", what, ciaccess.PolicyName)
+			return fmt.Errorf("the CI identity created %s: %s is not enforced. Inspect the policy", what, ciaccess.PolicyName)
+		case apierrors.IsForbidden(err):
+			// RBAC has not seen a binding just applied yet: retry, and say
+			// so if it never does.
+			last = err
 		case !apierrors.IsAlreadyExists(err) && ctx.Err() == nil:
-			return fmt.Errorf("checking that %s is enforced, as the CI identity (creating a copy of %s): %w. Nothing was stored", ciaccess.PolicyName, what, err)
+			return fmt.Errorf("checking that %s is enforced, as the CI identity (creating a copy of %s): %w", ciaccess.PolicyName, what, err)
 		}
 		if !waiting {
 			waiting = true
@@ -737,7 +855,10 @@ func probeGuard(ctx context.Context, ci, admin client.Client, probe *unstructure
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%s was not enforced within %s: the CI identity's writes to %s are not yet refused. Nothing was stored; rerun init", ciaccess.PolicyName, timeout, what)
+			if last != nil {
+				return fmt.Errorf("the CI identity was still refused by RBAC after %s, so %s could not be checked: %w", timeout, ciaccess.PolicyName, last)
+			}
+			return fmt.Errorf("%s was not enforced within %s: the CI identity's writes to %s are not yet refused; rerun init", ciaccess.PolicyName, timeout, what)
 		case <-time.After(tokenPoll):
 		}
 	}

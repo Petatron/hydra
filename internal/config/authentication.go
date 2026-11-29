@@ -27,7 +27,19 @@ const GitHubActionsIssuer = "https://token.actions.githubusercontent.com"
 // GitHub Actions': the repository and its owner by numeric id (names can be
 // re-registered after a rename or delete) and the one workflow, at one ref,
 // allowed to authenticate.
-var gitHubRequiredClaims = []string{"repository_id", "repository_owner_id", "job_workflow_ref"}
+var gitHubRequiredClaims = []string{"repository_id", "repository_owner_id", "job_workflow_ref", "workflow_ref"}
+
+// gitHubIDClaims are numeric ids, never names.
+var gitHubIDClaims = []string{"repository_id", "repository_owner_id"}
+
+// gitHubWorkflowRefRE is a workflow at a ref, as GitHub writes
+// job_workflow_ref (the file that runs: a reusable one when called) and
+// workflow_ref (the workflow that started the run): owner/repo/.github/
+// workflows/<file>@refs/<ref>. Pinning both is what pins the caller of a
+// reusable workflow.
+var gitHubWorkflowRefRE = regexp.MustCompile(`^[^/@\s]+/[^/@\s]+/\.github/workflows/[^/@\s]+@refs/[^\s]+$`)
+
+var digitsRE = regexp.MustCompile(`^[0-9]+$`)
 
 // serviceAccountIssuers are Kubernetes' own token issuers, which the API
 // server refuses as a JWT issuer: listing one would stop it starting.
@@ -86,7 +98,9 @@ func (c *ClusterConfig) validateAuthentication(errs *fieldErrors) {
 		field := fmt.Sprintf("%s.jwt[%d]", base, i)
 		c.validateIssuer(errs, field, j, issuers)
 		validatePrefix(errs, field, j, prefixes)
-		prefixes = append(prefixes, j.UsernamePrefix)
+		if j.UsernamePrefix != "" {
+			prefixes = append(prefixes, j.UsernamePrefix)
+		}
 		validateClaims(errs, field, j)
 	}
 }
@@ -104,7 +118,7 @@ func (c *ClusterConfig) validateIssuer(errs *fieldErrors, field string, j JWTAut
 	}
 	seen[j.Issuer] = true
 	for k, aud := range j.Audiences {
-		if !namesCluster(aud, c.Metadata.Name) {
+		if c.Metadata.Name != "" && !namesCluster(aud, c.Metadata.Name) {
 			errs.add(fmt.Sprintf("%s.audiences[%d]", field, k), "%q must name this cluster (%s), so a token minted for anything else is refused here; e.g. %q", aud, c.Metadata.Name, DefaultAudience(c.Metadata.Name))
 		}
 	}
@@ -147,8 +161,15 @@ func validateClaims(errs *fieldErrors, field string, j JWTAuthenticatorSpec) {
 				errs.add(field+".requiredClaims", "GitHub Actions mints tokens for every repository: %s is required (with %s)", k, strings.Join(gitHubRequiredClaims, ", "))
 			}
 		}
-		if ref := j.RequiredClaims["job_workflow_ref"]; ref != "" && (!strings.Contains(ref, "/.github/workflows/") || !strings.Contains(ref, "@refs/")) {
-			errs.add(field+".requiredClaims.job_workflow_ref", "must be <owner>/<repo>/.github/workflows/<file>@refs/<ref>, got %q", ref)
+		for _, k := range []string{"job_workflow_ref", "workflow_ref"} {
+			if ref := j.RequiredClaims[k]; ref != "" && !gitHubWorkflowRefRE.MatchString(ref) {
+				errs.add(field+".requiredClaims."+k, "must be <owner>/<repo>/.github/workflows/<file>@refs/<ref>, got %q", ref)
+			}
+		}
+		for _, k := range gitHubIDClaims {
+			if v := j.RequiredClaims[k]; v != "" && !digitsRE.MatchString(v) {
+				errs.add(field+".requiredClaims."+k, "must be the numeric id (names can be re-registered), got %q", v)
+			}
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(j.RequiredClaims)) {
@@ -162,9 +183,15 @@ func validateClaims(errs *fieldErrors, field string, j JWTAuthenticatorSpec) {
 }
 
 // namesCluster reports whether an audience names the cluster as a whole
-// word: hydra:mgmt names mgmt, hydra:mgmt2 and mgmt-org do not.
+// word: hydra:mgmt names mgmt, hydra:mgmt2 and mgmt-org do not. A leading
+// "hydra:" is the default audience's scheme, not a cluster name, so
+// hydra:hydra-mgmt does not name a cluster called hydra (hydra:hydra does).
 func namesCluster(aud, cluster string) bool {
-	for i := 0; ; {
+	if cluster == "" {
+		return false
+	}
+	aud = strings.TrimPrefix(aud, "hydra:")
+	for i := 0; i < len(aud); {
 		k := strings.Index(aud[i:], cluster)
 		if k < 0 {
 			return false
@@ -175,11 +202,13 @@ func namesCluster(aud, cluster string) bool {
 		}
 		i = start + 1
 	}
+	return false
 }
 
-// labelChar is a character a DNS-label cluster name can contain.
+// labelChar is a character that continues a word around a cluster name:
+// what a DNS label holds, and upper case, so mgmtB does not name mgmt.
 func labelChar(b byte) bool {
-	return b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-'
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-'
 }
 
 func hasDuplicate(s []string) bool {

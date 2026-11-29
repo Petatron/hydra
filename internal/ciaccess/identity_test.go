@@ -25,6 +25,7 @@ const oidcMgmtDoc = mgmtDoc + `  controlPlane:
             repository_id: "1"
             repository_owner_id: "2"
             job_workflow_ref: org/gitops/.github/workflows/deploy.yaml@refs/heads/main
+            workflow_ref: org/gitops/.github/workflows/deploy.yaml@refs/heads/main
 `
 
 const ciUser = "github:repo:org/gitops:environment:deploy"
@@ -189,5 +190,22 @@ func TestExecKubeconfig(t *testing.T) {
 	}
 	if _, err := ExecKubeconfig("https://x:6443", nil, "hydra", "a"); err == nil {
 		t.Error("no CA must be refused")
+	}
+}
+
+// The order of --user flags never changes the output.
+func TestRenderSortsUsers(t *testing.T) {
+	mg := mustParse(t, oidcMgmtDoc)
+	a, b := "github:repo:org/a:environment:e", "github:repo:org/b:environment:e"
+	one, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{mg}, Users: []string{a, b}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{mg}, Users: []string{b, a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(one) != string(two) {
+		t.Error("output depends on the order of the users")
 	}
 }

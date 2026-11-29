@@ -15,7 +15,8 @@
 # Read the real one (kubectl auth whoami in the workflow) before binding it. requiredClaims are what
 # restrict which of GitHub's tokens authenticate: pin the repository and its
 # owner by their numeric ids (names can be re-registered) and the one workflow
-# allowed to deploy. Values here are placeholders, not defaults.
+# allowed to deploy (job_workflow_ref and workflow_ref). Values here are
+# placeholders, not defaults.
 apiVersion: hydra.io/v1alpha1
 kind: ClusterConfig
 metadata:
@@ -39,3 +40,6 @@ spec:
             repository_id: "100000001"
             repository_owner_id: "100000002"
             job_workflow_ref: example-org/gitops/.github/workflows/deploy.yaml@refs/heads/main
+            # The workflow that started the run; equal to job_workflow_ref
+            # unless deploy.yaml is a reusable workflow, whose caller this pins.
+            workflow_ref: example-org/gitops/.github/workflows/deploy.yaml@refs/heads/main

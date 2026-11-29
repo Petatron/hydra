@@ -551,6 +551,7 @@ spec:
             repository_id: "123456789"         # numeric ids: names can be re-registered
             repository_owner_id: "987654321"
             job_workflow_ref: my-org/my-gitops/.github/workflows/deploy.yaml@refs/heads/main
+            workflow_ref: my-org/my-gitops/.github/workflows/deploy.yaml@refs/heads/main
           # audiences defaults to [hydra:<cluster>]; every audience must name the cluster
 ```
 
@@ -563,8 +564,11 @@ plane, passed with `--authentication-config` (Kubernetes v1.34 or later).
   value before binding: `kubectl auth whoami` from the workflow, or a dump of the token's claims.
 - **Restricting tokens:** GitHub mints tokens for any repository that asks, with any audience.
   `requiredClaims` are what limit which tokens authenticate, so every authenticator needs some.
-  For GitHub's issuer, hydra requires `repository_id`, `repository_owner_id` and a
-  `job_workflow_ref` pinned to `…/.github/workflows/<file>@refs/<ref>`. A cluster-specific
+  For GitHub's issuer, hydra requires:
+  - `repository_id` and `repository_owner_id`, as numeric ids;
+  - `job_workflow_ref` and `workflow_ref`, each `<owner>/<repo>/.github/workflows/<file>@refs/<ref>`.
+    `workflow_ref` names the workflow that started the run, which pins the caller of a reusable
+    workflow. A cluster-specific
   audience (one that names the cluster as a whole word) stops a token meant for something else
   being replayed.
 - **Refused issuer:** Kubernetes' own ServiceAccount issuer, which the API server rejects.
@@ -589,9 +593,15 @@ hydra ci init ... --user github:repo:my-org/my-gitops:environment:deploy \
   Drop the ServiceAccount once CI runs as the user, then delete its token Secret to revoke it.
 - **What `init` writes for a user:** a kubeconfig with the server and CA, and `hydra ci token` as
   its credential plugin. It holds no credential, so commit it.
+- **`init` and GitHub environments:** `init` writes kubeconfigs for GitHub Actions' tokens only, for
+  one issuer's users per run. Every `--user` must be the subject of a job in `--env`, ending in
+  `:environment:<env>`. Otherwise the environment's branch policy, which `init` checks, wouldn't
+  restrict who gets the token. For several issuers, render once with every `--user` and apply it.
 - **What `init`'s check proves, and when it binds:** a matching job's token is the credential, and
   it exists already, so `init` binds the user's rights only once the guard is proven.
-  - It applies everything but the bindings.
+  - It applies the namespaces, then the bindings shrunk to the subjects that are already bound and
+    still rendered, so an identity being dropped loses its rights before the policy stops matching
+    it. Then it applies everything else.
   - It impersonates the user with `system:masters`; the policy, matching on the username, still
     applies and must deny.
   - Only then does it apply the bindings, and probe again as a token arrives, with

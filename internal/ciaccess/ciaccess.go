@@ -186,7 +186,7 @@ func build(in Input) (*data, error) {
 		TokenSecret:        TokenSecret,
 		PolicyName:         PolicyName,
 		BindServiceAccount: !in.NoServiceAccount,
-		Users:              in.Users,
+		Users:              slices.Sorted(slices.Values(in.Users)),
 		Protected:          mg.Metadata.Name,
 		ProtectedEndpoint:  endpoint,
 	}
@@ -200,7 +200,7 @@ func build(in Input) (*data, error) {
 	if d.BindServiceAccount {
 		d.Usernames = append(d.Usernames, Username())
 	}
-	d.Usernames = append(d.Usernames, in.Users...)
+	d.Usernames = append(d.Usernames, d.Users...)
 	return d, nil
 }
 

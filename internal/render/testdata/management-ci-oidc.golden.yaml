@@ -130,6 +130,8 @@ spec:
               requiredValue: "100000001"
             - claim: repository_owner_id
               requiredValue: "100000002"
+            - claim: workflow_ref
+              requiredValue: example-org/gitops/.github/workflows/deploy.yaml@refs/heads/main
             issuer:
               audiences:
               - hydra:mgmt

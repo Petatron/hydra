@@ -75,12 +75,24 @@ spec:
             repository_id: "$repo_id"
             repository_owner_id: "$owner_id"
             job_workflow_ref: "$workflow_ref"
+            workflow_ref: "$workflow_ref"
 YAML
 
 echo "--- the authentication configuration hydra renders into the KubeadmControlPlane"
 mkdir -p "$work/authn"
 (cd "$root" && go run ./hack/e2e/authconfig "$cfg") >"$work/authn/authentication-config.yaml"
 cat "$work/authn/authentication-config.yaml"
+# The claim rules are what restrict which tokens authenticate; a render that
+# dropped them would still let this job in. Require each, with its value.
+for rule in "repository_id:$repo_id" "repository_owner_id:$owner_id" "job_workflow_ref:$workflow_ref" "workflow_ref:$workflow_ref"; do
+  claim=${rule%%:*}
+  value=${rule#*:}
+  grep -q -A1 -- "- claim: $claim\$" "$work/authn/authentication-config.yaml" &&
+    grep -A1 -- "- claim: $claim\$" "$work/authn/authentication-config.yaml" | grep -qF -- "requiredValue: $value" ||
+    grep -A1 -- "- claim: $claim\$" "$work/authn/authentication-config.yaml" | grep -qF -- "requiredValue: \"$value\"" ||
+    { echo "the rendered configuration does not require $claim = $value" >&2; exit 1; }
+done
+echo "ok: the rendered configuration requires every pinned claim"
 
 image=$(hydra version | sed -n 's/^ *bootstrap: kind node //p')
 test -n "$image"
