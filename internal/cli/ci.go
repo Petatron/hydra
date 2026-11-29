@@ -846,6 +846,9 @@ func probeGuard(ctx context.Context, ci, admin client.Client, probe *unstructure
 			// RBAC has not seen a binding just applied yet: retry, and say
 			// so if it never does.
 			last = err
+		case apierrors.IsAlreadyExists(err):
+			// Past RBAC: what is left to wait for is the policy.
+			last = nil
 		case !apierrors.IsAlreadyExists(err) && ctx.Err() == nil:
 			return fmt.Errorf("checking that %s is enforced, as the CI identity (creating a copy of %s): %w", ciaccess.PolicyName, what, err)
 		}

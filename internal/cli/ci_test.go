@@ -390,6 +390,7 @@ func TestProbeGuard(t *testing.T) {
 		"created, but no uid":     {replies: []error{nil}, want: "is not enforced", noUID: true},
 		"rbac not yet":            {replies: []error{forbidden, forbidden, denied}},
 		"rbac never":              {replies: []error{forbidden}, want: "still refused by RBAC"},
+		"rbac then policy slow":   {replies: []error{forbidden, exists}, want: "was not enforced within"},
 		"another error":           {replies: []error{apierrors.NewBadRequest("no")}, want: "checking that hydra-ci-guard is enforced"},
 	} {
 		t.Run(name, func(t *testing.T) {
