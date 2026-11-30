@@ -45,6 +45,10 @@ spec:
   # Platform addons from hydra's catalogue, installed by Cluster API Add-on
   # Provider Helm (ADR-002). The version defaults to the catalogue's; params
   # default too (metrics-server skips verifying kubelets' self-signed
-  # serving certificates unless kubeletInsecureTLS: false).
+  # serving certificates unless kubeletInsecureTLS: false). keda is
+  # protected: dropping it later needs --allow-remove=keda, because
+  # uninstalling it deletes its CRDs and every ScaledObject with them.
   addons:
     - name: metrics-server
+    - name: keda
+      version: 2.21.1
