@@ -28,7 +28,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 | `hydra cluster pivot` / `create --self-hosted` | PET-83 | implemented |
 | `hydra cluster delete --self-hosted`, `--finish-split` | PET-87 | implemented, proven on hardware |
 | `hydra cluster upgrade` | PET-24 | implemented (hardware proof pending) |
-| `spec.addons` (CAAPH, catalogue in `internal/addons`: metrics-server, keda) | PET-98, PET-95 | implemented (hardware proof pending) |
+| `spec.addons` (CAAPH): user addons declared in full; catalogue names (metrics-server, keda) deprecated | PET-98, PET-95, PET-109 | implemented; catalogue install and upgrade proven on hardware (KEDA on hydra-wl0, PET-95); user addons pending their hardware proof |
 | `hydra cluster apply` (create + scoped pruning) | PET-99 | implemented, kind e2e (hardware proof pending) |
 | `cni: hydra` through CAAPH (`spec.network.ciliumVersion`) | PET-100 | implemented, kind and CAPD e2e (hardware proof pending) |
 | `--bastion` (management API through an SSH jump host) | PET-102 | implemented; tunnel and TLS proven on hardware through `cp` |
@@ -44,7 +44,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 | `internal/cli/` | cobra command tree |
 | `internal/config/` | `hydra.yaml` types, defaults and validation (`Parse` is the only entry) |
 | `internal/render/` | `hydra.yaml` → Cluster API manifests; `templates/cluster.yaml.tmpl` |
-| `internal/addons/` | the **curated addon catalogue** (ADR-002): chart, allowed versions, params and how they map to Helm values. Adding an addon, version or param is a reviewed change, like any pin |
+| `internal/addons/` | the **addon catalogue** (ADR-002): the CNI, and the entries hydra.yaml may still name in the deprecated name-only form (metrics-server, keda). A user addon declared in full (`internal/config/addons.go`) needs no entry. Changing an entry is a reviewed change, like any pin, and its full form must keep rendering the same proxy spec (`TestFullFormRendersTheSameProxySpec`) |
 | `internal/cluster/` | create/plan/status/delete against a management cluster: SSA apply, live dry-run diff, controller-reported status, label-scoped teardown, safety checks |
 | `internal/bootstrap/` | the temporary kind management cluster: kind and clusterctl as Go libraries behind small interfaces, faked in tests |
 | `internal/bastion/` | `--bastion`: the system `ssh -N -L` to the management API and a kubeconfig pointed at it, still verifying TLS for the real server name (insecure and proxy-url kubeconfigs are refused). No ssh connection sharing; WaitDelay bounds Close when a ProxyCommand child holds stderr; Linux Pdeathsig. Identity checks keep using the kubeconfig as given. Tests make the test binary a fake ssh that forwards for real |

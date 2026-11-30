@@ -60,8 +60,8 @@ func TestObjectsFromRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(objs) != 14 {
-		t.Fatalf("want 14 objects (header comment skipped), got %d", len(objs))
+	if len(objs) != 15 {
+		t.Fatalf("want 15 objects (header comment skipped), got %d", len(objs))
 	}
 	if objs[0].GetKind() != kindHydraCluster || objs[len(objs)-1].GetKind() != "HelmChartProxy" {
 		t.Errorf("order not kept: first %s, last %s", objs[0].GetKind(), objs[len(objs)-1].GetKind())

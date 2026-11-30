@@ -62,21 +62,62 @@ type ClusterSpec struct {
 	ControlPlane ControlPlaneSpec `json:"controlPlane"`
 	NodePools    []NodePoolSpec   `json:"nodePools,omitempty"`
 
-	// Addons are platform addons from hydra's catalogue (internal/addons),
-	// each installed by Cluster API Add-on Provider Helm (ADR-002).
+	// Addons are the cluster's user addons, each installed by Cluster API
+	// Add-on Provider Helm (ADR-002, amended by PET-108). An entry either
+	// declares its chart in full, or names a catalogue entry (deprecated).
 	Addons []AddonSpec `json:"addons,omitempty"`
 }
 
-// AddonSpec selects one catalogue addon.
+// AddonSpec is one user addon. The full form gives the chart itself
+// (repoURL, chart, version, namespace, and optionally releaseName, values and
+// protected); hydra installs it as declared and does not vet it. The
+// name-only form names an entry of hydra's catalogue (internal/addons),
+// optionally with a version and params; it is deprecated, and resolves to
+// exactly what its full form would render.
 type AddonSpec struct {
-	// Name is the catalogue entry, e.g. metrics-server.
+	// Name names the addon: its HelmChartProxy is <cluster>-<name>. In the
+	// name-only form it is the catalogue entry, e.g. metrics-server.
 	Name string `json:"name"`
-	// Version is the chart version, one the catalogue allows. Defaults to the
-	// catalogue's default for this addon.
+	// Version is the chart version. The full form requires an exact
+	// version; the name-only form takes one the catalogue allows, and
+	// defaults to the catalogue's default.
 	Version string `json:"version,omitempty"`
-	// Params are the addon's declared settings; unset ones take their
-	// defaults. Raw Helm values are not accepted.
+	// Params are a catalogue addon's declared settings (name-only form only);
+	// unset ones take their defaults.
 	Params map[string]any `json:"params,omitempty"`
+
+	// RepoURL is the chart repository: an https:// Helm repository or an
+	// oci:// registry. Full form only, and required there.
+	RepoURL string `json:"repoURL,omitempty"`
+	// Chart is the chart's name in that repository. Full form only.
+	Chart string `json:"chart,omitempty"`
+	// Namespace is where the release is installed on the workload cluster;
+	// CAAPH creates it. Full form only.
+	Namespace string `json:"namespace,omitempty"`
+	// ReleaseName is the Helm release's name. Full form only; defaults to
+	// Name.
+	ReleaseName string `json:"releaseName,omitempty"`
+	// Values are the chart's Helm values. Full form only. render writes
+	// them into the HelmChartProxy as YAML (keys sorted, numbers as YAML
+	// reads them), which is how Helm reads them too. "{{" is refused
+	// anywhere in them: CAAPH runs values through Go templating, and render
+	// must show what is installed. Never put a credential here: rendered
+	// output and the proxy are readable; point the chart at a Secret.
+	Values map[string]any `json:"values,omitempty"`
+	// Protected makes removing the addon from hydra.yaml need
+	// `apply --allow-remove=<name>`, because removing its proxy uninstalls
+	// the release (and the CRDs and custom resources a chart may carry).
+	// Full form only; defaults to true. render records it on the proxy
+	// (hydra.io/protected), and apply reads it from there, so a change to it
+	// takes effect once applied.
+	Protected *bool `json:"protected,omitempty"`
+}
+
+// Full reports whether a declares its chart itself, rather than naming a
+// catalogue entry: any full-form field makes it a full entry.
+func (a AddonSpec) Full() bool {
+	return a.RepoURL != "" || a.Chart != "" || a.Namespace != "" || a.ReleaseName != "" ||
+		a.Values != nil || a.Protected != nil
 }
 
 // HypervisorSpec points the cluster at a hypervisor.

@@ -71,6 +71,9 @@ type pruneContext struct {
 	inUse map[string]bool
 	// renderedAddons are the addons hydra.yaml still lists.
 	renderedAddons map[string]bool
+	// renderedReleases maps each rendered proxy's release, as
+	// namespace/releaseName, to that proxy's addon.
+	renderedReleases map[string]string
 	// poolFlag is the --prune-pools value that names each removed
 	// MachineDeployment and no other, by MachineDeployment name; "" when no
 	// value does. Missing means the pool name.
@@ -182,10 +185,16 @@ func refuseAmbiguousPools(out []Orphan, mds []string, pc pruneContext) {
 }
 
 // classifyProxy decides a HelmChartProxy. Without a flag apply deletes only
-// hydra's own proxy (named <cluster>-<addon>) for a catalogued, unprotected
-// addon hydra.yaml no longer lists. Deleting a proxy uninstalls its release,
-// and any proxy for the same addon shares that release, so anything else is
-// removed only when named.
+// hydra's own proxy (named <cluster>-<addon>) for an unprotected addon
+// hydra.yaml no longer lists. Deleting a proxy uninstalls its release, and any
+// proxy for the same addon shares that release, so anything else is removed
+// only when named.
+//
+// Whether an addon is protected is read from the live proxy's
+// hydra.io/protected label (PET-108): hydra.yaml no longer lists it, and a
+// user addon is in no catalogue. A proxy without the label was rendered by an
+// older hydra, from the catalogue; the catalogue decides it, and an addon the
+// catalogue does not know counts as protected.
 func classifyProxy(o *unstructured.Unstructured, pc pruneContext) (PruneAction, string) {
 	name := o.GetLabels()[render.AddonLabelKey]
 	byProxy := ProxyPrefix + o.GetName()
@@ -197,6 +206,11 @@ func classifyProxy(o *unstructured.Unstructured, pc pruneContext) (PruneAction, 
 		// No flag removes the CNI (ADR-002 decision 4). Any proxy labelled
 		// for it may share its release, so none is removed on its own.
 		return PruneRefused, fmt.Sprintf("this is the CNI (%s): removing its proxy uninstalls %s from the running cluster, and nodes still read Ready, so apply never removes it, not even with --allow-remove. Put spec.network.cni: hydra back; handing it to another tool is a break-glass procedure (README, \"Leaving hydra's Cilium\")", name, name)
+	case pc.renderedReleases[proxyRelease(o)] != "":
+		// Renaming an addon, or a second proxy for a release hydra.yaml
+		// declares: deleting this one uninstalls the release the rendered
+		// addon uses (PET-108), so no flag removes it.
+		return PruneRefused, fmt.Sprintf("its release %s is the one addon %s in hydra.yaml uses: deleting this proxy uninstalls that release, so apply never removes it, not even with --allow-remove. Renaming an addon that keeps its release is not supported; keep the old name, or give the new addon its own releaseName (a fresh install)", proxyRelease(o), pc.renderedReleases[proxyRelease(o)])
 	case allowedProxy && !hydras:
 		// proxy/<name> is for proxies hydra did not make. hydra's own proxy
 		// for a protected or uncatalogued addon still needs the addon named.
@@ -205,14 +219,29 @@ func classifyProxy(o *unstructured.Unstructured, pc pruneContext) (PruneAction, 
 		return PruneRefused, fmt.Sprintf("another proxy for addon %s, which hydra.yaml still lists; deleting it would uninstall the release the addon uses. Remove it by hand, or pass --allow-remove=%s", name, byProxy)
 	case !hydras:
 		return PruneRefused, "not a proxy hydra made, so not removed on its own; pass --allow-remove=" + byProxy + " to uninstall its release"
-	case known && !entry.Protected:
+	case !proxyProtected(o, entry, known):
 		return PruneDelete, "addon " + name + " is no longer in hydra.yaml; deleting its proxy uninstalls it"
 	case slices.Contains(pc.opts.AllowRemove, name):
 		return PruneDelete, "addon " + name + " removal allowed by --allow-remove; deleting its proxy uninstalls it"
-	case known:
-		return PruneRefused, fmt.Sprintf("addon %s is protected; put it back in hydra.yaml, or pass --allow-remove=%s to uninstall it", name, name)
 	}
-	return PruneRefused, fmt.Sprintf("addon %s is not one this hydra knows, so not removed on its own; pass --allow-remove=%s to uninstall it", name, name)
+	return PruneRefused, fmt.Sprintf("addon %s is protected; put it back in hydra.yaml, or pass --allow-remove=%s to uninstall it (to remove it without the flag later, first apply it with protected: false)", name, name)
+}
+
+// proxyProtected reports whether removing (or reinstalling) an addon's proxy
+// needs --allow-remove. Every proxy hydra renders carries hydra.io/protected,
+// so only exactly "false" unprotects it; any other value is protected. A
+// proxy without the label is from an older hydra and judged by the catalogue;
+// an addon the catalogue does not know is protected.
+func proxyProtected(o *unstructured.Unstructured, entry addons.Addon, known bool) bool {
+	if v, ok := o.GetLabels()[render.ProtectedLabelKey]; ok {
+		return v != "false"
+	}
+	return !known || entry.Protected
+}
+
+// proxyRelease is a HelmChartProxy's release, as namespace/releaseName.
+func proxyRelease(o *unstructured.Unstructured) string {
+	return proxySpec(o, "namespace") + "/" + proxySpec(o, "releaseName")
 }
 
 // lookupAddon finds a catalogue entry; tests replace it to cover protected
@@ -241,10 +270,12 @@ func (m *Manager) PlanPrune(ctx context.Context, objs []*unstructured.Unstructur
 	if err != nil {
 		return nil, err
 	}
-	pc := pruneContext{cluster: cluster, opts: opts, inUse: inUse, renderedAddons: map[string]bool{}}
+	pc := pruneContext{cluster: cluster, opts: opts, inUse: inUse, renderedAddons: map[string]bool{}, renderedReleases: map[string]string{}}
 	for _, o := range objs {
 		if o.GetKind() == render.KindHelmChartProxy {
-			pc.renderedAddons[o.GetLabels()[render.AddonLabelKey]] = true
+			addon := o.GetLabels()[render.AddonLabelKey]
+			pc.renderedAddons[addon] = true
+			pc.renderedReleases[proxyRelease(o)] = addon
 		}
 	}
 	var candidates []*unstructured.Unstructured

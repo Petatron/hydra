@@ -597,3 +597,60 @@ func TestNoAddonsNoHelmChartProxy(t *testing.T) {
 	}
 
 }
+
+// PET-108: moving a catalogue addon to its full form must change only the
+// proxy's labels, never its spec: CAAPH would upgrade on a version or values
+// change, and uninstall and reinstall on a release or namespace change, which
+// for keda deletes its CRDs and every ScaledObject.
+func TestFullFormRendersTheSameProxySpec(t *testing.T) {
+	base := `apiVersion: hydra.io/v1alpha1
+kind: ClusterConfig
+metadata:
+  name: c1
+spec:
+  storagePool: pool
+  image:
+    name: img.qcow2
+  network:
+    controlPlaneEndpoint: 10.0.0.10
+    bridges: [br0]
+  addons:
+`
+	spec := func(t *testing.T, addonsYAML string) (map[string]any, map[string]any) {
+		t.Helper()
+		c, err := config.Parse([]byte(base + addonsYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := renderAddons(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hcp map[string]any
+		if err := yaml.Unmarshal(out, &hcp); err != nil {
+			t.Fatal(err)
+		}
+		return hcp["spec"].(map[string]any), hcp["metadata"].(map[string]any)["labels"].(map[string]any)
+	}
+	for _, name := range addons.Names() {
+		entry, _ := addons.Lookup(name)
+		for _, version := range entry.Versions {
+			t.Run(name+"@"+version, func(t *testing.T) {
+				c, err := config.Parse([]byte(base + "    - name: " + name + "\n      version: " + version + "\n"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				note := c.AddonNotes()[0]
+				full := note[strings.Index(note, "\n")+1:]
+				nameOnly, nameOnlyLabels := spec(t, "    - name: "+name+"\n      version: "+version+"\n")
+				written, writtenLabels := spec(t, full+"\n")
+				if !reflect.DeepEqual(nameOnly, written) {
+					t.Errorf("spec differs:\nname-only %v\nfull      %v", nameOnly, written)
+				}
+				if nameOnlyLabels[ProtectedLabelKey] != strconv.FormatBool(entry.Protected) || writtenLabels[ProtectedLabelKey] != nameOnlyLabels[ProtectedLabelKey] {
+					t.Errorf("protected: name-only %v, full %v, catalogue %v", nameOnlyLabels[ProtectedLabelKey], writtenLabels[ProtectedLabelKey], entry.Protected)
+				}
+			})
+		}
+	}
+}

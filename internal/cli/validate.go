@@ -76,6 +76,7 @@ exits non-zero if any check fails. It writes nothing anywhere.`,
 			if err != nil {
 				return err
 			}
+			printAddonNotes(cmd, cfg)
 			in := validate.Input{Config: cfg}
 			if credentials != "" {
 				creds, err := bootstrap.LoadCredentials(credentials)

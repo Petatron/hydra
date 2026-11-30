@@ -120,7 +120,7 @@ func TestRejects(t *testing.T) {
 		{"autoscaled with replicas", "    bridges: [br0]", "    bridges: [br0]\n  nodePools:\n    - {name: w, replicas: 2, vcpus: 1, memory: 2Gi, diskSize: 20Gi, autoscaling: {min: 0, max: 3}}", "omitted with autoscaling"},
 		{"bad bounds", "    bridges: [br0]", "    bridges: [br0]\n  nodePools:\n    - {name: w, vcpus: 1, memory: 2Gi, diskSize: 20Gi, autoscaling: {min: 4, max: 3}}", "autoscaling"},
 		{"bad label", "    bridges: [br0]", "    bridges: [br0]\n  nodePools:\n    - {name: w, replicas: 1, vcpus: 1, memory: 2Gi, diskSize: 20Gi, labels: {'a b': x}}", "labels"},
-		{"unknown addon", "  storagePool: pool", "  storagePool: pool\n  addons:\n    - name: nope", "unknown addon \"nope\""},
+		{"unknown addon", "  storagePool: pool", "  storagePool: pool\n  addons:\n    - name: nope", "unknown catalogue addon \"nope\""},
 		{"duplicate addon", "  storagePool: pool", "  storagePool: pool\n  addons:\n    - name: metrics-server\n    - name: metrics-server", "more than once"},
 		{"the CNI as an addon", "  storagePool: pool", "  storagePool: pool\n  addons:\n    - {name: cilium}", "spec.addons[0].name: cilium is the CNI"},
 		{"addon version", "  storagePool: pool", "  storagePool: pool\n  addons:\n    - {name: metrics-server, version: 9.9.9}", "spec.addons[0].version"},

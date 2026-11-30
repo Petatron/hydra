@@ -84,6 +84,7 @@ HydraCluster references its credentials Secret by name only.`,
 			if err != nil {
 				return err
 			}
+			printAddonNotes(cmd, cfg)
 			manifests, err := render.Render(cfg, render.Options{CLIVersion: Version})
 			if err != nil {
 				return err

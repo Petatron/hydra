@@ -39,8 +39,13 @@ const (
 	// name, so commands can find all of a cluster's objects (to delete what
 	// Cluster API does not own) without needing hydra.yaml to still validate.
 	ClusterLabelKey = "hydra.io/cluster"
-	// AddonLabelKey names the catalogue addon a HelmChartProxy installs.
+	// AddonLabelKey names the addon a HelmChartProxy installs.
 	AddonLabelKey = "hydra.io/addon"
+	// ProtectedLabelKey records on an addon's HelmChartProxy whether removing
+	// the addon needs --allow-remove ("true" or "false"). apply reads it
+	// from the live proxy, because by then hydra.yaml no longer lists the
+	// addon; a proxy without it is judged by the catalogue, or protected.
+	ProtectedLabelKey = "hydra.io/protected"
 )
 
 // KindHelmChartProxy is CAAPH's per-addon object.
@@ -284,17 +289,10 @@ func AddonName(cluster, addon string) string { return cluster + "-" + addon }
 func renderAddons(c *config.ClusterConfig) ([]byte, error) {
 	var out bytes.Buffer
 	for _, a := range c.Spec.Addons {
-		entry, ok := addons.Lookup(a.Name)
-		if !ok {
-			return nil, fmt.Errorf("addon %q is not in the catalogue", a.Name)
-		}
-		params, problems := entry.Resolve(a.Params)
-		if len(problems) > 0 {
-			return nil, fmt.Errorf("addon %s: %s", a.Name, strings.Join(problems, "; "))
-		}
-		values, err := yaml.Marshal(entry.Values(params))
+		r := a.ResolveAddon()
+		values, err := yaml.Marshal(r.Values)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("addon %s: values: %w", a.Name, err)
 		}
 		hcp := helmChartProxy{
 			APIVersion: "addons.cluster.x-k8s.io/v1alpha1",
@@ -302,15 +300,19 @@ func renderAddons(c *config.ClusterConfig) ([]byte, error) {
 			Metadata: objectMeta{
 				Name:      AddonName(c.Metadata.Name, a.Name),
 				Namespace: c.Metadata.Namespace,
-				Labels:    map[string]string{ClusterLabelKey: c.Metadata.Name, AddonLabelKey: a.Name},
+				Labels: map[string]string{
+					ClusterLabelKey:   c.Metadata.Name,
+					AddonLabelKey:     a.Name,
+					ProtectedLabelKey: strconv.FormatBool(r.Protected),
+				},
 			},
 			Spec: helmChartProxySpec{
 				ClusterSelector:   labelSelector{MatchLabels: map[string]string{ClusterLabelKey: c.Metadata.Name}},
-				RepoURL:           entry.RepoURL,
-				ChartName:         entry.Chart,
-				Version:           a.Version,
-				ReleaseName:       entry.ReleaseName,
-				Namespace:         entry.Namespace,
+				RepoURL:           r.RepoURL,
+				ChartName:         r.Chart,
+				Version:           r.Version,
+				ReleaseName:       r.ReleaseName,
+				Namespace:         r.Namespace,
 				ReconcileStrategy: reconcileContinuous,
 				ValuesTemplate:    string(values),
 			},
@@ -319,7 +321,11 @@ func renderAddons(c *config.ClusterConfig) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		fmt.Fprintf(&out, "---\n# Addon %s %s, installed and kept in step by Cluster API Add-on Provider Helm.\n", a.Name, a.Version)
+		source := "declared in hydra.yaml, not vetted by hydra"
+		if r.Catalogued {
+			source = "from hydra's catalogue"
+		}
+		fmt.Fprintf(&out, "---\n# Addon %s %s (%s), installed and kept in step by Cluster API Add-on Provider Helm.\n", a.Name, r.Version, source)
 		out.Write(b)
 	}
 	return out.Bytes(), nil

@@ -386,6 +386,7 @@ used.`,
 			if err != nil {
 				return err
 			}
+			printAddonNotes(cmd, cfg)
 			objs, err := renderObjects(cfg)
 			if err != nil {
 				return err
@@ -472,6 +473,7 @@ interrupted apply is finished by running it again.`,
 			if err != nil {
 				return err
 			}
+			printAddonNotes(cmd, cfg)
 			objs, err := renderObjects(cfg)
 			if err != nil {
 				return err
@@ -566,7 +568,7 @@ func runCreate(ctx context.Context, cmd *cobra.Command, t *target, cfg *config.C
 	} else if unprotected {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "note: %s\n", cluster.UnprotectedRollNote)
 	}
-	if err := checkPruneRefusals(ctx, m, objs, ns, name, o.prune); err != nil {
+	if err := checkAddonRefusals(ctx, cmd, m, objs, ns, name, o.prune); err != nil {
 		return "", err
 	}
 	unrecorded, err := applyNotingCNIChange(ctx, m, cfg, objs, forceConflicts)
@@ -683,6 +685,39 @@ func waitAvailable(ctx context.Context, cmd *cobra.Command, m *cluster.Manager, 
 	return s, err
 }
 
+// checkAddonRefusals runs, before anything is written, the two checks that
+// can refuse what applying objs does to what already runs: reinstalls of
+// protected addons, then what apply would have to prune.
+func checkAddonRefusals(ctx context.Context, cmd *cobra.Command, m *cluster.Manager, objs []*unstructured.Unstructured, ns, name string, prune *cluster.PruneOptions) error {
+	if err := checkReinstalls(ctx, cmd, m, objs, prune); err != nil {
+		return err
+	}
+	return checkPruneRefusals(ctx, m, objs, ns, name, prune)
+}
+
+// checkReinstalls refuses create or apply, before anything is written, when
+// an addon's chart, repository, release or namespace would change and the
+// addon is protected (or the CNI): CAAPH uninstalls such a release before
+// installing it again (PET-108). An allowed reinstall is noted on stderr.
+// prune is apply's; create passes nil, so only unprotected addons pass.
+func checkReinstalls(ctx context.Context, cmd *cobra.Command, m *cluster.Manager, objs []*unstructured.Unstructured, prune *cluster.PruneOptions) error {
+	var allowRemove []string
+	if prune != nil {
+		allowRemove = prune.AllowRemove
+	}
+	reinstalls, err := m.Reinstalls(ctx, objs, allowRemove)
+	if err != nil {
+		return err
+	}
+	if err := cluster.ReinstallRefusals(reinstalls); err != nil {
+		return err
+	}
+	for _, r := range reinstalls {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "note: %s\n", r)
+	}
+	return nil
+}
+
 // checkPruneRefusals refuses an apply, before anything is written, when it
 // would have to remove something it may not. Refusals depend only on what is
 // labelled and what is rendered, so they hold before and after the apply.
@@ -774,6 +809,7 @@ them would do. Templates still in use are re-checked by apply after it applies.`
 			if err != nil {
 				return err
 			}
+			printAddonNotes(cmd, cfg)
 			objs, err := renderObjects(cfg)
 			if err != nil {
 				return err
@@ -817,6 +853,17 @@ them would do. Templates still in use are re-checked by apply after it applies.`
 			}
 			if len(drift) > 0 {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "! version: hydra.yaml says %s, but %s. create refuses this; `hydra cluster upgrade --to %s --dry-run` shows the ordered upgrade\n", cfg.Spec.KubernetesVersion, strings.Join(drift, ", "), cfg.Spec.KubernetesVersion)
+			}
+			reinstalls, err := t.m.Reinstalls(contextOf(cmd), objs, prune.AllowRemove)
+			if err != nil {
+				return err
+			}
+			for _, r := range reinstalls {
+				if r.Refused {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "! %s; apply will not run until it is resolved\n", r)
+				} else {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "! %s\n", r)
+				}
 			}
 			return printPlan(cmd.OutOrStdout(), changes, orphans)
 		},
@@ -1102,4 +1149,13 @@ func writeKubeconfig(path string, kc []byte, explicit bool) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// printAddonNotes says, on stderr, what hydra notices about spec.addons
+// without refusing it: deprecated name-only entries (with the full form to
+// write instead) and user addons hydra installs without vetting.
+func printAddonNotes(cmd *cobra.Command, cfg *config.ClusterConfig) {
+	for _, n := range cfg.AddonNotes() {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "note: %s\n", n)
+	}
 }

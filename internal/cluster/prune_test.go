@@ -57,6 +57,16 @@ func proxy(name, addon string) *unstructured.Unstructured {
 	return o
 }
 
+// protectedProxy is hydra's proxy for addon with its hydra.io/protected
+// label set to value (PET-108).
+func protectedProxy(name, addon, value string) *unstructured.Unstructured {
+	o := proxy(name, addon)
+	l := o.GetLabels()
+	l[render.ProtectedLabelKey] = value
+	o.SetLabels(l)
+	return o
+}
+
 // The decision table, one row per case (ADR-002 decisions 3 and 4).
 func TestClassify(t *testing.T) {
 	withCatalogue(t)
@@ -85,6 +95,16 @@ func TestClassify(t *testing.T) {
 		{"hydra's proxy, protected addon, proxy/ is not enough", proxy("c-guarded", "guarded"), PruneOptions{AllowRemove: []string{"proxy/c-guarded"}}, PruneRefused, "--allow-remove=guarded"},
 		{"hydra's proxy, uncatalogued addon, proxy/ is not enough", proxy("c-gone", "gone"), PruneOptions{AllowRemove: []string{"proxy/c-gone"}}, PruneRefused, "--allow-remove=gone"},
 		{"hydra's proxy, unprotected addon, proxy/ changes nothing", proxy("c-plain", "plain"), PruneOptions{AllowRemove: []string{"proxy/c-plain"}}, PruneDelete, "no longer in hydra.yaml"},
+		// PET-108: protection is read from the live proxy's label; the
+		// catalogue decides only for a proxy without it.
+		{"user addon labelled unprotected", protectedProxy("c-user", "user", "false"), PruneOptions{}, PruneDelete, "no longer in hydra.yaml"},
+		{"user addon labelled protected", protectedProxy("c-user", "user", "true"), PruneOptions{}, PruneRefused, "--allow-remove=user"},
+		{"user addon labelled protected, allowed", protectedProxy("c-user", "user", "true"), PruneOptions{AllowRemove: []string{"user"}}, PruneDelete, "--allow-remove"},
+		{"the label overrides an unprotected catalogue entry", protectedProxy("c-plain", "plain", "true"), PruneOptions{}, PruneRefused, "protected: false"},
+		{"the label overrides a protected catalogue entry", protectedProxy("c-guarded", "guarded", "false"), PruneOptions{}, PruneDelete, ""},
+		{"an unreadable label is protected, whatever the catalogue says", protectedProxy("c-plain", "plain", "yes"), PruneOptions{}, PruneRefused, "--allow-remove=plain"},
+		{"an unreadable label on a user addon is protected", protectedProxy("c-user", "user", "yes"), PruneOptions{}, PruneRefused, "--allow-remove=user"},
+		{"the CNI labelled unprotected is still never removed", protectedProxy("c-cilium", "cilium", "false"), PruneOptions{AllowRemove: []string{"cilium"}}, PruneRefused, "the CNI"},
 		{"the CNI", proxy("c-cilium", "cilium"), PruneOptions{}, PruneRefused, "not even with --allow-remove"},
 		{"the CNI, named by addon", proxy("c-cilium", "cilium"), PruneOptions{AllowRemove: []string{"cilium"}}, PruneRefused, "the CNI"},
 		{"the CNI, named by proxy", proxy("c-cilium", "cilium"), PruneOptions{AllowRemove: []string{"proxy/c-cilium"}}, PruneRefused, "the CNI"},
@@ -335,5 +355,27 @@ func TestTemplatesInUseFailsClosed(t *testing.T) {
 		case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
 			t.Errorf("%s: want %q, got %v", tc.name, tc.wantErr, err)
 		}
+	}
+}
+
+// PET-108: renaming an addon that keeps its release must not uninstall the
+// release the renamed addon now uses, whatever the flags.
+func TestClassifyKeepsAReleaseStillRendered(t *testing.T) {
+	withCatalogue(t)
+	old := protectedProxy("c-keda", "keda", "false")
+	_ = unstructured.SetNestedField(old.Object, "keda", "spec", "namespace")
+	_ = unstructured.SetNestedField(old.Object, "keda", "spec", "releaseName")
+	pc := pruneContext{cluster: "c", renderedAddons: map[string]bool{"keda2": true}, renderedReleases: map[string]string{"keda/keda": "keda2"}}
+	for _, opts := range []PruneOptions{{}, {AllowRemove: []string{"keda"}}, {AllowRemove: []string{"proxy/c-keda"}}} {
+		got := classify(old, pc)
+		if got.Action != PruneRefused || !strings.Contains(got.Why, "addon keda2 in hydra.yaml uses") {
+			t.Errorf("%+v: %s %s", opts, got.Action, got.Why)
+		}
+		pc.opts = opts
+	}
+	// Another release is judged as before.
+	pc.renderedReleases = map[string]string{"keda/other": "keda2"}
+	if got := classify(old, pc); got.Action != PruneDelete {
+		t.Errorf("unrelated release: %s %s", got.Action, got.Why)
 	}
 }
