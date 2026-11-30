@@ -45,6 +45,12 @@ func TestLookup(t *testing.T) {
 	if _, ok := Lookup("metrics-server"); !ok {
 		t.Error("metrics-server missing")
 	}
+	if a, ok := Lookup(KEDA); !ok || !a.Protected || a.CNI {
+		t.Errorf("keda: %+v, %v; want a protected, non-CNI addon", a, ok)
+	}
+	if got := Names(); !slices.Equal(got, []string{KEDA, MetricsServer}) {
+		t.Errorf("Names() = %v", got)
+	}
 	if _, ok := Lookup("nope"); ok {
 		t.Error("unknown addon found")
 	}

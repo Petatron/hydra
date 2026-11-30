@@ -28,7 +28,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 | `hydra cluster pivot` / `create --self-hosted` | PET-83 | implemented |
 | `hydra cluster delete --self-hosted`, `--finish-split` | PET-87 | implemented, proven on hardware |
 | `hydra cluster upgrade` | PET-24 | implemented (hardware proof pending) |
-| `spec.addons` (CAAPH, catalogue in `internal/addons`) | PET-98 | implemented |
+| `spec.addons` (CAAPH, catalogue in `internal/addons`: metrics-server, keda) | PET-98, PET-95 | implemented (hardware proof pending) |
 | `hydra cluster apply` (create + scoped pruning) | PET-99 | implemented, kind e2e (hardware proof pending) |
 | `cni: hydra` through CAAPH (`spec.network.ciliumVersion`) | PET-100 | implemented, kind and CAPD e2e (hardware proof pending) |
 | `--bastion` (management API through an SSH jump host) | PET-102 | implemented; tunnel and TLS proven on hardware through `cp` |

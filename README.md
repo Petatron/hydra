@@ -289,6 +289,7 @@ installs CAAPH; `create` refuses a hydra.yaml with addons on a management cluste
 
   | Addon | Versions | Params |
   |---|---|---|
+  | `keda` (protected) | `2.21.0`, `2.21.1` (default) | none. Installed in namespace `keda`. Its CRDs are part of the release, so uninstalling it deletes every ScaledObject, ScaledJob and TriggerAuthentication on the cluster; removing it needs `--allow-remove=keda` |
   | `metrics-server` | `3.13.1`, `3.14.0` (default) | `kubeletInsecureTLS` (default `true`): kubeadm's kubelets serve self-signed certificates, which metrics-server cannot verify without this |
 
 - A version change in hydra.yaml upgrades the addon on the next `create`. A change made on the

@@ -67,6 +67,9 @@ type Addon struct {
 // MetricsServer is the metrics-server addon's name, chart and release.
 const MetricsServer = "metrics-server"
 
+// KEDA is the KEDA addon's name, chart and release.
+const KEDA = "keda"
+
 // Cilium is the CNI's name, chart and release (cni: hydra).
 const Cilium = "cilium"
 
@@ -91,6 +94,22 @@ var catalogue = []Addon{
 		DefaultVersion: "1.19.1",
 		Protected:      true,
 		CNI:            true,
+	},
+	{
+		Name:        KEDA,
+		RepoURL:     "https://kedacore.github.io/charts",
+		Chart:       KEDA,
+		ReleaseName: KEDA,
+		Namespace:   "keda",
+		// 2.21.1 is the latest release; 2.21.0 is kept so an upgrade can be
+		// proven on a live cluster (PET-95). The chart ships KEDA's CRDs as
+		// templates with no keep policy, so uninstalling the release deletes
+		// every ScaledObject, ScaledJob and TriggerAuthentication on the
+		// cluster: KEDA is protected.
+		Versions:       []string{"2.21.0", "2.21.1"},
+		DefaultVersion: "2.21.1",
+		Protected:      true,
+		Values:         func(map[string]any) map[string]any { return map[string]any{} },
 	},
 	{
 		Name:        MetricsServer,

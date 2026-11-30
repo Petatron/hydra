@@ -190,8 +190,8 @@ expect machinedeployment "$name-extra" live
 expect helmchartproxy "$name-metrics-server" live
 
 echo "--- an addon hydra does not know, and a superseded template"
-# The catalogue has no protected addon yet; an uncatalogued addon takes the
-# same refusal, and needs the same --allow-remove=<addon>.
+# An uncatalogued addon takes the same refusal as a protected one (keda), and
+# needs the same --allow-remove=<addon>.
 cat >"$work/planted.yaml" <<EOF
 apiVersion: addons.cluster.x-k8s.io/v1alpha1
 kind: HelmChartProxy
