@@ -42,13 +42,29 @@ spec:
       autoscaling:
         min: 0
         max: 6
-  # Platform addons from hydra's catalogue, installed by Cluster API Add-on
-  # Provider Helm (ADR-002). The version defaults to the catalogue's; params
-  # default too (metrics-server skips verifying kubelets' self-signed
-  # serving certificates unless kubeletInsecureTLS: false). keda is
-  # protected: dropping it later needs --allow-remove=keda, because
-  # uninstalling it deletes its CRDs and every ScaledObject with them.
+  # Addons, each installed and kept in step by Cluster API Add-on Provider
+  # Helm on the management cluster (ADR-002, amended by PET-108). Declare a
+  # chart in full: hydra installs it as written and does not vet it. A full
+  # entry is protected unless it says protected: false; removing a protected
+  # addon needs `apply --allow-remove=<name>`, because uninstalling a chart
+  # can delete its CRDs and every custom resource with them.
   addons:
-    - name: metrics-server
     - name: keda
+      repoURL: https://kedacore.github.io/charts
+      chart: keda
       version: 2.21.1
+      namespace: keda
+      values: {}
+    - name: podinfo                     # from an OCI registry, with values
+      repoURL: oci://ghcr.io/stefanprodan/charts
+      chart: podinfo
+      version: 6.9.2
+      namespace: demo
+      protected: false                  # removing it simply uninstalls it
+      values:
+        replicaCount: 2
+        ui:
+          message: rendered as written
+    # Deprecated: naming a catalogue addon. It still works, and validate,
+    # plan and apply print the full form that replaces it.
+    - name: metrics-server

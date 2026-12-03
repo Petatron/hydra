@@ -123,7 +123,7 @@ autoscaled node pools, are in [`examples/`](examples/).
 | `spec.controlPlane` | 3 × 4 vCPU / 8Gi / 40Gi | Replicas must be 1, 3 or 5 |
 | `spec.controlPlane.schedulable` | `true` if no node pools | Removes the control-plane taint |
 | `spec.nodePools[]` | — | `name`, `replicas` or `autoscaling: {min, max}`, size, `labels` (not in the `kubernetes.io` / `k8s.io` namespaces, which the kubelet refuses) |
-| `spec.addons[]` | — | Platform addons from hydra's catalogue: `name`, optional `version` (one the catalogue allows), optional `params` (see below) |
+| `spec.addons[]` | — | Addons, each a Helm chart: declared in full (`name`, `repoURL`, `chart`, `version`, `namespace`, optional `releaseName`, `values`, `protected`), or, deprecated, a catalogue `name` with optional `version` and `params` (see below) |
 
 ## Render it
 
@@ -266,42 +266,73 @@ person owns the CNI, including a cluster built before hydra managed it.
   any machine, and `plan` warns when its dry-run keeps the label; all three print the
   `kubectl label` command that removes it, aimed at the management cluster.
 
-### Platform addons: `spec.addons`
+### Addons: `spec.addons`
 
 ```yaml
 spec:
   addons:
-    - name: metrics-server            # from hydra's catalogue
-      version: 3.14.0                 # optional; one the catalogue allows
-      params:
-        kubeletInsecureTLS: true      # optional; each addon declares its own
+    - name: keda                                  # names the proxy: <cluster>-keda
+      repoURL: https://kedacore.github.io/charts  # https:// Helm repository, or oci:// registry
+      chart: keda
+      version: 2.21.1                             # exact; no ranges
+      namespace: keda                             # created if missing
+      releaseName: keda                           # optional; defaults to name
+      values: {}                                  # optional; the chart's Helm values, as written
+      protected: true                             # optional; the default (see below)
 ```
 
 Each addon becomes a `HelmChartProxy` (`<cluster>-<addon>`) that
 [Cluster API Add-on Provider Helm](https://github.com/kubernetes-sigs/cluster-api-addon-provider-helm)
-(CAAPH) installs on the cluster and keeps in step with hydra.yaml (ADR-002). `hydra bootstrap`
-installs CAAPH; `create` refuses a hydra.yaml with addons on a management cluster without it, and
-`status` shows each addon's state.
+(CAAPH) installs on the cluster and keeps in step with hydra.yaml (ADR-002, amended by PET-108).
+`hydra bootstrap` installs CAAPH; `create` refuses a hydra.yaml with addons on a management
+cluster without it, and `status` shows each addon's state.
 
-- Only catalogued addons, versions and params are accepted, checked by `validate`, `render` and
-  `create`; raw Helm values are not. The catalogue is in
-  [`internal/addons`](internal/addons/addons.go):
+- **Any chart, no hydra release needed.** hydra installs a full entry exactly as declared and
+  does not vet it: `validate`, `plan`, `create` and `apply` say so on stderr. The CNI is not an
+  addon you declare: it is `spec.network.cni`.
+- `validate` checks the entry: an `https://` or `oci://` repository with no credentials, query or
+  fragment in it (private repositories are not supported yet); an exact chart version; DNS-label
+  names; a release name Helm accepts (53 characters); and no `{{` anywhere in `values`, because
+  CAAPH would template it and `render` must show what is installed. Two addons, or an addon and
+  the CNI, may not share a release.
+- **Never put a credential in `values`:** they are rendered, and stored in the HelmChartProxy, where
+  anyone who can read hydra.yaml or the management cluster can read them. Point the chart at an
+  existing Secret instead; hydra notes values whose keys look like credentials.
+- **Protected by default.** Removing a protected addon from hydra.yaml makes `plan` show *refused*
+  and `apply` refuse, unless `--allow-remove=<addon>` names it: uninstalling a chart can delete its
+  CRDs and every custom resource with them (KEDA's ScaledObjects, for one). `render` records the
+  setting on the proxy as `hydra.io/protected`, and `apply` reads it from the live proxy, because by
+  then hydra.yaml no longer lists the addon. So to let an addon go without the flag, first apply
+  it with `protected: false`, then remove it.
+- **Changing an addon's `repoURL`, `chart`, `releaseName` or `namespace` reinstalls it:** CAAPH
+  uninstalls the release before installing it again. `plan` shows it as a reinstall; for a
+  protected addon `create` and `apply` refuse unless `apply --allow-remove=<addon>` names it, and
+  the CNI is never reinstalled. A version or values change is an ordinary upgrade.
+- **Renaming an addon** leaves its old proxy to prune, and deleting that proxy uninstalls its
+  release. If the renamed entry keeps the same release, `apply` refuses outright: no flag removes a
+  proxy whose release hydra.yaml still declares. Keep the name, or give the renamed addon its own
+  `releaseName` (a fresh install).
+- **Deprecated: naming a catalogue addon.** `- name: metrics-server` (or `keda`), with an optional
+  `version` from the catalogue and its `params`, still works. hydra prints the full entry to
+  write instead; it renders the same proxy spec, so switching to it reinstalls nothing. The
+  catalogue ([`internal/addons`](internal/addons/addons.go)) will drop these entries in a later
+  release:
 
-  | Addon | Versions | Params |
-  |---|---|---|
-  | `keda` (protected) | `2.21.0`, `2.21.1` (default) | none. Installed in namespace `keda`. Its CRDs are part of the release, so uninstalling it deletes every ScaledObject, ScaledJob and TriggerAuthentication on the cluster; removing it needs `--allow-remove=keda` |
-  | `metrics-server` | `3.13.1`, `3.14.0` (default) | `kubeletInsecureTLS` (default `true`): kubeadm's kubelets serve self-signed certificates, which metrics-server cannot verify without this |
+  | Addon | Versions | Params | Protected |
+  |---|---|---|---|
+  | `keda` | `2.21.0`, `2.21.1` (default) | none; namespace `keda` | yes: its CRDs are part of the release |
+  | `metrics-server` | `3.13.1`, `3.14.0` (default) | `kubeletInsecureTLS` (default `true`): kubeadm's kubelets serve self-signed certificates, which metrics-server cannot verify without this | no |
 
 - A version change in hydra.yaml upgrades the addon on the next `create`. A change made on the
   workload cluster behind CAAPH's back is put right at CAAPH's next resync (up to 10 minutes).
-- **Pin `version` for anything you care about.** An addon without one takes the catalogue's
-  default, so a hydra release that moves the default upgrades the addon on your next `create`
-  (`plan` shows the change first).
+- A full entry always names its version. A deprecated catalogue entry without one takes the
+  catalogue's default, so a hydra release that moves the default upgrades it on your next
+  `create` (`plan` shows the change first).
 - `create` does not wait for addons: they settle after the cluster is Available. `status` shows
   each one, and the reason when it is not Ready. A pivot waits for every addon to be Ready on the
   target before it deletes the bootstrap cluster.
-- **Removing an addon from hydra.yaml and running `apply` uninstalls it**; `create` leaves its
-  `HelmChartProxy` in place. Protected addons need `--allow-remove=<addon>` (see below); the CNI is
+- **Removing an unprotected addon from hydra.yaml and running `apply` uninstalls it**; `create`
+  leaves its `HelmChartProxy` in place. Protected addons need `--allow-remove=<addon>`; the CNI is
   never removed. Deleting a
   `HelmChartProxy` by hand, or removing the Cluster's `hydra.io/cluster` label, also uninstalls the
   addon within seconds, and CAAPH has no way to keep it.
@@ -424,11 +455,12 @@ them from a host that reaches the API, or through your own `ssh -L`.
 
   | No longer in hydra.yaml | `apply` |
   |---|---|
-  | hydra's `HelmChartProxy` for a removed addon (`<cluster>-<addon>`; deleting it uninstalls the addon) | deletes it; a protected or uncatalogued addon only with `--allow-remove=<addon>`, otherwise apply refuses before writing anything |
-  | Any other proxy labelled for the cluster (a duplicate, one made by hand) | refuses unless named as `--allow-remove=proxy/<name>`: a duplicate shares the release of the addon hydra.yaml still lists |
+  | hydra's `HelmChartProxy` for a removed addon (`<cluster>-<addon>`; deleting it uninstalls the addon) | deletes it if the proxy is labelled `hydra.io/protected: "false"` (an unlabelled proxy, from an older hydra, is judged by the catalogue, and an addon it does not know counts as protected); a protected addon only with `--allow-remove=<addon>`, otherwise apply refuses before writing anything |
+  | hydra's proxy for an addon renamed in hydra.yaml that keeps its release (`releaseName` and `namespace`) | refuses, even with `--allow-remove`: deleting it uninstalls the release the renamed addon uses |
+  | Any other proxy labelled for the cluster (a duplicate, one made by hand) | refuses unless named as `--allow-remove=proxy/<name>`: a duplicate shares the release of an addon hydra.yaml still lists, so deleting it uninstalls that release |
   | A superseded machine or bootstrap template | deletes it once no machine, MachineSet or control plane uses it (a later apply removes one still in use) |
   | A node pool (`MachineDeployment`) | keeps it unless named with `--prune-pools=<pool>`, because deleting it deletes its machines and VMs; a value that names more than one removed pool (a pool name can equal another pool's MachineDeployment name) refuses, and `plan` prints a value that names each alone |
-  | The CNI's `HelmChartProxy` (`<cluster>-cilium`), or any proxy labelled for the CNI | refuses, even with `--allow-remove`: removing it uninstalls Cilium from the running cluster |
+  | The CNI's `HelmChartProxy` (`<cluster>-cilium`), or any proxy labelled for the CNI or installing its release | refuses, even with `--allow-remove`: removing it uninstalls Cilium from the running cluster |
   | The control plane, `HydraCluster`, health check, the old CNI ClusterResourceSet and ConfigMap | never |
 
   `plan` takes `--prune-pools` and `--allow-remove` too, to show exactly what `apply` with them would

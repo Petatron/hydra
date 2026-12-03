@@ -631,13 +631,62 @@ spec:
     tunnelProtocol: vxlan
   version: 1.19.1
 ---
-# Addon metrics-server 3.14.0, installed and kept in step by Cluster API Add-on Provider Helm.
+# Addon keda 2.21.1 (declared in hydra.yaml, not vetted by hydra), installed and kept in step by Cluster API Add-on Provider Helm.
+apiVersion: addons.cluster.x-k8s.io/v1alpha1
+kind: HelmChartProxy
+metadata:
+  labels:
+    hydra.io/addon: keda
+    hydra.io/cluster: demo
+    hydra.io/protected: "true"
+  name: demo-keda
+  namespace: demo
+spec:
+  chartName: keda
+  clusterSelector:
+    matchLabels:
+      hydra.io/cluster: demo
+  namespace: keda
+  reconcileStrategy: Continuous
+  releaseName: keda
+  repoURL: https://kedacore.github.io/charts
+  valuesTemplate: |
+    {}
+  version: 2.21.1
+---
+# Addon podinfo 6.9.2 (declared in hydra.yaml, not vetted by hydra), installed and kept in step by Cluster API Add-on Provider Helm.
+apiVersion: addons.cluster.x-k8s.io/v1alpha1
+kind: HelmChartProxy
+metadata:
+  labels:
+    hydra.io/addon: podinfo
+    hydra.io/cluster: demo
+    hydra.io/protected: "false"
+  name: demo-podinfo
+  namespace: demo
+spec:
+  chartName: podinfo
+  clusterSelector:
+    matchLabels:
+      hydra.io/cluster: demo
+  namespace: demo
+  reconcileStrategy: Continuous
+  releaseName: podinfo
+  repoURL: oci://ghcr.io/stefanprodan/charts
+  valuesTemplate: |
+    replicaCount: 2
+    ui:
+      message: rendered as written
+  version: 6.9.2
+---
+# Addon metrics-server 3.14.0 (from hydra's catalogue), installed and kept in step by Cluster API Add-on Provider Helm.
 apiVersion: addons.cluster.x-k8s.io/v1alpha1
 kind: HelmChartProxy
 metadata:
   labels:
     hydra.io/addon: metrics-server
     hydra.io/cluster: demo
+    hydra.io/protected: "false"
   name: demo-metrics-server
   namespace: demo
 spec:
@@ -653,25 +702,3 @@ spec:
     args:
     - --kubelet-insecure-tls
   version: 3.14.0
----
-# Addon keda 2.21.1, installed and kept in step by Cluster API Add-on Provider Helm.
-apiVersion: addons.cluster.x-k8s.io/v1alpha1
-kind: HelmChartProxy
-metadata:
-  labels:
-    hydra.io/addon: keda
-    hydra.io/cluster: demo
-  name: demo-keda
-  namespace: demo
-spec:
-  chartName: keda
-  clusterSelector:
-    matchLabels:
-      hydra.io/cluster: demo
-  namespace: keda
-  reconcileStrategy: Continuous
-  releaseName: keda
-  repoURL: https://kedacore.github.io/charts
-  valuesTemplate: |
-    {}
-  version: 2.21.1

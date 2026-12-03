@@ -126,3 +126,12 @@ func TestCilium(t *testing.T) {
 		t.Error("canonical values contain {{, which CAAPH would template")
 	}
 }
+
+// An entry without a values function resolves to empty values, never nil
+// and never a panic.
+func TestFromCatalogueWithoutValues(t *testing.T) {
+	r := Addon{Name: "x"}.FromCatalogue("1.0.0", nil)
+	if r.Values == nil || len(r.Values) != 0 {
+		t.Errorf("values: %v", r.Values)
+	}
+}

@@ -386,6 +386,7 @@ used.`,
 			if err != nil {
 				return err
 			}
+			printAddonNotes(cmd, cfg)
 			objs, err := renderObjects(cfg)
 			if err != nil {
 				return err
@@ -451,7 +452,12 @@ renders are deleted where that is safe (ADR-002).
     (<cluster>-<addon>) is deleted, which uninstalls the addon. A protected
     or uncatalogued addon is refused unless named with --allow-remove; any
     other proxy labelled for the cluster (a duplicate, one made by hand) is
-    refused unless named as --allow-remove=proxy/<name>.
+    refused unless named as --allow-remove=proxy/<name>. hydra's own proxy
+    for an addon renamed in hydra.yaml that keeps its release is never
+    removed: that would uninstall the release the renamed addon uses.
+  - An addon whose chart, repoURL, releaseName or namespace changes: CAAPH
+    uninstalls and reinstalls it. Refused for a protected addon unless named
+    with --allow-remove, and always for the CNI; plan shows it.
   - A superseded machine or bootstrap template: deleted once no machine,
     MachineSet or control plane uses it (a later apply removes one still in
     use).
@@ -472,6 +478,7 @@ interrupted apply is finished by running it again.`,
 			if err != nil {
 				return err
 			}
+			printAddonNotes(cmd, cfg)
 			objs, err := renderObjects(cfg)
 			if err != nil {
 				return err
@@ -507,7 +514,7 @@ const adoptCNIUsage = "with cni: hydra, let hydra's Cilium take over a cluster t
 
 func addPruneFlags(c *cobra.Command, p *cluster.PruneOptions) {
 	c.Flags().StringSliceVar(&p.Pools, "prune-pools", nil, "node pools removed from hydra.yaml to delete, with their machines and VMs, by name; repeat or comma-separate")
-	c.Flags().StringSliceVar(&p.AllowRemove, "allow-remove", nil, "protected or uncatalogued addons to uninstall although apply would refuse, by addon name, or any other proxy as proxy/<name>; repeat or comma-separate")
+	c.Flags().StringSliceVar(&p.AllowRemove, "allow-remove", nil, "protected or uncatalogued addons to uninstall or reinstall although apply would refuse, by addon name, or any other proxy as proxy/<name>; repeat or comma-separate")
 }
 
 type createOptions struct {
@@ -566,7 +573,7 @@ func runCreate(ctx context.Context, cmd *cobra.Command, t *target, cfg *config.C
 	} else if unprotected {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "note: %s\n", cluster.UnprotectedRollNote)
 	}
-	if err := checkPruneRefusals(ctx, m, objs, ns, name, o.prune); err != nil {
+	if err := checkAddonRefusals(ctx, cmd, m, objs, ns, name, o.prune); err != nil {
 		return "", err
 	}
 	unrecorded, err := applyNotingCNIChange(ctx, m, cfg, objs, forceConflicts)
@@ -683,6 +690,42 @@ func waitAvailable(ctx context.Context, cmd *cobra.Command, m *cluster.Manager, 
 	return s, err
 }
 
+// checkAddonRefusals runs, before anything is written, the two checks that
+// can refuse what applying objs does to what already runs: reinstalls of
+// protected addons, then what apply would have to prune.
+// An allowed reinstall is noted on stderr only once nothing is refused, so a
+// note that apply goes ahead never comes before apply refusing.
+func checkAddonRefusals(ctx context.Context, cmd *cobra.Command, m *cluster.Manager, objs []*unstructured.Unstructured, ns, name string, prune *cluster.PruneOptions) error {
+	reinstalls, err := checkReinstalls(ctx, m, objs, prune)
+	if err != nil {
+		return err
+	}
+	if err := checkPruneRefusals(ctx, m, objs, ns, name, prune); err != nil {
+		return err
+	}
+	for _, r := range reinstalls {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "note: %s\n", r)
+	}
+	return nil
+}
+
+// checkReinstalls refuses create or apply, before anything is written, when
+// an addon's chart, repository, release or namespace would change and the
+// addon is protected (or the CNI): CAAPH uninstalls such a release before
+// installing it again (PET-108). It returns the allowed reinstalls. prune is
+// apply's; create passes nil, so only unprotected addons pass.
+func checkReinstalls(ctx context.Context, m *cluster.Manager, objs []*unstructured.Unstructured, prune *cluster.PruneOptions) ([]cluster.Reinstall, error) {
+	var allowRemove []string
+	if prune != nil {
+		allowRemove = prune.AllowRemove
+	}
+	reinstalls, err := m.Reinstalls(ctx, objs, allowRemove)
+	if err != nil {
+		return nil, err
+	}
+	return reinstalls, cluster.ReinstallRefusals(reinstalls)
+}
+
 // checkPruneRefusals refuses an apply, before anything is written, when it
 // would have to remove something it may not. Refusals depend only on what is
 // labelled and what is rendered, so they hold before and after the apply.
@@ -774,6 +817,7 @@ them would do. Templates still in use are re-checked by apply after it applies.`
 			if err != nil {
 				return err
 			}
+			printAddonNotes(cmd, cfg)
 			objs, err := renderObjects(cfg)
 			if err != nil {
 				return err
@@ -818,7 +862,11 @@ them would do. Templates still in use are re-checked by apply after it applies.`
 			if len(drift) > 0 {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "! version: hydra.yaml says %s, but %s. create refuses this; `hydra cluster upgrade --to %s --dry-run` shows the ordered upgrade\n", cfg.Spec.KubernetesVersion, strings.Join(drift, ", "), cfg.Spec.KubernetesVersion)
 			}
-			return printPlan(cmd.OutOrStdout(), changes, orphans)
+			reinstalls, err := t.m.Reinstalls(contextOf(cmd), objs, prune.AllowRemove)
+			if err != nil {
+				return err
+			}
+			return printPlan(cmd.OutOrStdout(), changes, orphans, reinstalls)
 		},
 	}
 	c.Flags().StringVarP(&file, "file", "f", "hydra.yaml", "path to hydra.yaml")
@@ -849,8 +897,33 @@ func orphanSummary(orphans []cluster.Orphan) string {
 	return s + "."
 }
 
-func printPlan(w io.Writer, changes []cluster.Change, orphans []cluster.Orphan) error {
+// reinstallSummary closes a plan with refused reinstalls, so it never ends
+// reading as an ordinary change count; "" when none is refused.
+func reinstallSummary(reinstalls []cluster.Reinstall) string {
+	refused := 0
+	for _, r := range reinstalls {
+		if r.Refused {
+			refused++
+		}
+	}
+	if refused == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" %d reinstall(s) refused, so apply will not run until each is resolved (see the ! refused reinstall lines).", refused)
+}
+
+// printPlan prints the dry-run's changes, what apply would prune, and the
+// addons a change would reinstall: "!" marks what makes apply refuse,
+// "! note:" what it goes ahead with.
+func printPlan(w io.Writer, changes []cluster.Change, orphans []cluster.Orphan, reinstalls []cluster.Reinstall) error {
 	var b strings.Builder
+	for _, r := range reinstalls {
+		if r.Refused {
+			fmt.Fprintf(&b, "! %s\n", r)
+		} else {
+			fmt.Fprintf(&b, "! note: %s\n", r)
+		}
+	}
 	for _, o := range orphans {
 		switch o.Action {
 		case cluster.PruneDelete:
@@ -885,9 +958,9 @@ func printPlan(w io.Writer, changes []cluster.Change, orphans []cluster.Orphan) 
 		}
 	}
 	if len(orphans) > 0 {
-		fmt.Fprintf(&b, "%d change(s); %s\n", len(changes), orphanSummary(orphans))
+		fmt.Fprintf(&b, "%d change(s); %s%s\n", len(changes), orphanSummary(orphans), reinstallSummary(reinstalls))
 	} else {
-		fmt.Fprintf(&b, "%d change(s).\n", len(changes))
+		fmt.Fprintf(&b, "%d change(s).%s\n", len(changes), reinstallSummary(reinstalls))
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
@@ -1102,4 +1175,13 @@ func writeKubeconfig(path string, kc []byte, explicit bool) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// printAddonNotes says, on stderr, what hydra notices about spec.addons
+// without refusing it: deprecated name-only entries (with the full form to
+// write instead) and user addons hydra installs without vetting.
+func printAddonNotes(cmd *cobra.Command, cfg *config.ClusterConfig) {
+	for _, n := range cfg.AddonNotes() {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "note: %s\n", n)
+	}
 }

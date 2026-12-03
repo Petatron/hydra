@@ -170,7 +170,7 @@ expect() {
   echo "    $1 $ns/$2: $3"
 }
 
-# full lists a node pool and an addon; $cfg is the same cluster without them.
+# full lists a node pool and addons; $cfg is the same cluster without them.
 full="$work/full.yaml"
 cp "$cfg" "$full"
 cat >>"$full" <<'EOF'
@@ -182,12 +182,41 @@ cat >>"$full" <<'EOF'
       diskSize: 20Gi
   addons:
     - name: metrics-server
+    - name: podinfo-https
+      repoURL: https://stefanprodan.github.io/podinfo
+      chart: podinfo
+      version: 6.9.2
+      namespace: podinfo-https
+      protected: false
+    - name: podinfo-oci
+      repoURL: oci://ghcr.io/stefanprodan/charts
+      chart: podinfo
+      version: 6.9.2
+      namespace: podinfo-oci
+      values:
+        replicaCount: 1
 EOF
 
-echo "--- hydra cluster apply: creates the cluster, its pool and its addon"
+# protected_label ADDON: the hydra.io/protected label on ADDON's proxy.
+protected_label() {
+  kubectl get helmchartproxy -n "$ns" "$name-$1" -o 'jsonpath={.metadata.labels.hydra\.io/protected}'
+}
+
+echo "--- hydra cluster apply: creates the cluster, its pool and its addons"
 run apply-create "$hydra" cluster apply -f "$full" --wait=false
 expect machinedeployment "$name-extra" live
 expect helmchartproxy "$name-metrics-server" live
+# PET-108: user addons from a Helm repository and an OCI registry, with their
+# protection recorded on the proxy; the deprecated name-only entry says so.
+expect helmchartproxy "$name-podinfo-https" live
+expect helmchartproxy "$name-podinfo-oci" live
+says apply-create "metrics-server: naming a catalogue addon is deprecated"
+says apply-create "podinfo-oci: chart podinfo 6.9.2 from oci://ghcr.io/stefanprodan/charts, installed as declared"
+for want in "metrics-server false" "podinfo-https false" "podinfo-oci true"; do
+  got="${want% *} $(protected_label "${want% *}")"
+  [ "$got" = "$want" ] || { echo "FAIL: hydra.io/protected: $got, want $want" >&2; exit 1; }
+  echo "    $name-${want% *}: hydra.io/protected=${want#* }"
+done
 
 echo "--- an addon hydra does not know, and a superseded template"
 # An uncatalogued addon takes the same refusal as a protected one (keda), and
@@ -240,17 +269,62 @@ expect hydramachinetemplate "$name-cp-stale" gone
 expect helmchartproxy "$name-metrics-server" live
 expect machinedeployment "$name-extra" live
 
-echo "--- plan shows what dropping the pool and the addon does"
+echo "--- a protected addon is never reinstalled or renamed away by accident"
+# Changing an addon's namespace (or chart, repository, release name) makes
+# CAAPH uninstall the release before installing it again.
+moved="$work/moved.yaml"
+sed 's/^      namespace: podinfo-oci$/      namespace: podinfo-moved/' "$full" >"$moved"
+grep -q '^      namespace: podinfo-moved$' "$moved"
+run plan-moved "$hydra" cluster plan -f "$moved"
+says plan-moved "! refused reinstall HelmChartProxy $ns/$name-podinfo-oci"
+refused apply-moved "$hydra" cluster apply -f "$moved" --wait=false
+says apply-moved "--allow-remove=podinfo-oci"
+lacks apply-moved "applied "
+# Renaming it but keeping its release: deleting the old proxy would
+# uninstall the release the renamed one uses, so no flag allows it.
+renamed="$work/renamed.yaml"
+sed 's/^    - name: podinfo-oci$/    - name: podinfo-renamed\n      releaseName: podinfo-oci/' "$full" >"$renamed"
+grep -q '^    - name: podinfo-renamed$' "$renamed"
+refused apply-renamed "$hydra" cluster apply -f "$renamed" --wait=false --allow-remove=podinfo-oci
+says apply-renamed "not even with --allow-remove"
+lacks apply-renamed "applied "
+expect helmchartproxy "$name-podinfo-oci" live
+expect helmchartproxy "$name-podinfo-renamed" gone
+
+echo "--- dropping the user addons: the protected one is refused, by its live label"
+run plan-user "$hydra" cluster plan -f "$cfg"
+says plan-user "- prune HelmChartProxy $ns/$name-podinfo-https"
+says plan-user "! refused HelmChartProxy $ns/$name-podinfo-oci"
+says plan-user "--allow-remove=podinfo-oci"
+refused apply-user "$hydra" cluster apply -f "$cfg" --wait=false
+says apply-user "--allow-remove=podinfo-oci"
+lacks apply-user "applied "
+expect helmchartproxy "$name-podinfo-https" live
+expect helmchartproxy "$name-podinfo-oci" live
+
+echo "--- applying protected: false first lets the addon go without a flag"
+unprotected="$work/unprotected.yaml"
+awk '{print} /^      namespace: podinfo-oci$/ {print "      protected: false"}' "$full" >"$unprotected"
+grep -q '^      protected: false$' "$unprotected"
+run apply-unprotect "$hydra" cluster apply -f "$unprotected" --wait=false
+[ "$(protected_label podinfo-oci)" = false ] || { echo "FAIL: podinfo-oci is still labelled protected" >&2; exit 1; }
+echo "    $name-podinfo-oci: hydra.io/protected=false"
+
+echo "--- plan shows what dropping the pool and the addons does"
 run plan-dropped "$hydra" cluster plan -f "$cfg"
 says plan-dropped "- prune HelmChartProxy $ns/$name-metrics-server"
+says plan-dropped "- prune HelmChartProxy $ns/$name-podinfo-https"
+says plan-dropped "- prune HelmChartProxy $ns/$name-podinfo-oci"
 says plan-dropped "needs --prune-pools=extra"
 # Dropping the pool and the addon changes nothing else.
 says plan-dropped "No changes to apply;"
 
-echo "--- apply prunes the dropped addon and keeps the pool"
+echo "--- apply prunes the dropped addons and keeps the pool"
 run apply-dropped "$hydra" cluster apply -f "$cfg" --wait=false
 says apply-dropped "needs --prune-pools=extra"
 expect helmchartproxy "$name-metrics-server" gone
+expect helmchartproxy "$name-podinfo-https" gone
+expect helmchartproxy "$name-podinfo-oci" gone
 expect machinedeployment "$name-extra" live
 # The pool's templates are in use while its MachineSet is: kept, not pruned.
 hmt=$(kept apply-dropped HydraMachineTemplate)

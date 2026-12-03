@@ -194,7 +194,7 @@ func orphanOf(kind, name string, action cluster.PruneAction, why string) cluster
 
 func TestPlanWordingWithOrphans(t *testing.T) {
 	var b bytes.Buffer
-	if err := printPlan(&b, nil, []cluster.Orphan{orphanOf("MachineDeployment", "c-old", cluster.PruneNeedsFlag, "needs --prune-pools")}); err != nil {
+	if err := printPlan(&b, nil, []cluster.Orphan{orphanOf("MachineDeployment", "c-old", cluster.PruneNeedsFlag, "needs --prune-pools")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(b.String(), "matches hydra.yaml") || !strings.Contains(b.String(), "1 object(s) no longer rendered, 0 of which apply would prune") {
@@ -206,11 +206,39 @@ func TestPlanWordingWithOrphans(t *testing.T) {
 	// Only a refusal, and nothing else changed: the last line must say apply
 	// will not run.
 	b.Reset()
-	if err := printPlan(&b, nil, []cluster.Orphan{orphanOf("HelmChartProxy", "c-guarded", cluster.PruneRefused, "addon guarded is protected")}); err != nil {
+	if err := printPlan(&b, nil, []cluster.Orphan{orphanOf("HelmChartProxy", "c-guarded", cluster.PruneRefused, "addon guarded is protected")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if want := "No changes to apply; 1 object(s) no longer rendered, 0 of which apply would prune; 1 refused, so apply will not run"; !strings.Contains(b.String(), want) {
 		t.Errorf("lacks %q:\n%s", want, b.String())
+	}
+}
+
+// A refused reinstall must close the plan as a refusal, not as an ordinary
+// change count; an allowed one is a note.
+func TestPlanWordingWithReinstalls(t *testing.T) {
+	changes := []cluster.Change{{Action: "update", Object: "HelmChartProxy default/c-keda", Diff: "-namespace: keda\n+namespace: other"}}
+	refused := cluster.Reinstall{Name: "default/c-keda", Addon: "keda", Changed: []string{`namespace: "keda" -> "other"`}, Refused: true, Why: "protected"}
+	allowed := cluster.Reinstall{Name: "default/c-demo", Addon: "demo", Changed: []string{`chartName: "a" -> "b"`}, Why: "unprotected"}
+	var b bytes.Buffer
+	if err := printPlan(&b, changes, nil, []cluster.Reinstall{refused, allowed}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"! refused reinstall HelmChartProxy default/c-keda",
+		"! note: reinstall HelmChartProxy default/c-demo",
+		"1 change(s). 1 reinstall(s) refused, so apply will not run until each is resolved",
+	} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("lacks %q:\n%s", want, b.String())
+		}
+	}
+	b.Reset()
+	if err := printPlan(&b, changes, nil, []cluster.Reinstall{allowed}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(b.String(), "apply will not run") || !strings.HasSuffix(b.String(), "1 change(s).\n") {
+		t.Errorf("an allowed reinstall must not read as a refusal:\n%s", b.String())
 	}
 }
 
@@ -756,7 +784,7 @@ func TestCluPrintPlan(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var b bytes.Buffer
-			if err := printPlan(&b, tc.changes, tc.orphans); err != nil {
+			if err := printPlan(&b, tc.changes, tc.orphans, nil); err != nil {
 				t.Fatal(err)
 			}
 			for _, w := range tc.want {

@@ -1,11 +1,12 @@
-// Package addons is hydra's curated catalogue of platform addons (ADR-002).
+// Package addons is hydra's curated catalogue of addons (ADR-002).
 //
-// An addon is a Helm chart every cluster may run because it is a Hydra
-// cluster. hydra.yaml names addons from this catalogue only, picks a version
-// from the versions listed here, and sets the params each addon declares;
-// render turns each into a HelmChartProxy that Cluster API Add-on Provider
-// Helm (CAAPH) reconciles. The catalogue is code: a new addon, version or
-// param is a reviewed change, like any other pinned version.
+// Since PET-108 the catalogue holds the CNI, which hydra owns, and the
+// entries hydra.yaml may still name in the deprecated name-only form
+// (metrics-server, keda). Any other chart is a user addon, declared in full
+// in hydra.yaml and installed as declared. Either way render turns each
+// addon into a HelmChartProxy that Cluster API Add-on Provider Helm (CAAPH)
+// reconciles. The catalogue is code: a new entry, version or param is a
+// reviewed change, like any other pinned version.
 package addons
 
 import (
@@ -135,6 +136,31 @@ var catalogue = []Addon{
 			return map[string]any{}
 		},
 	},
+}
+
+// Resolved is one addon as render installs it, whichever form hydra.yaml
+// used: declared in full by the user, or named from the catalogue.
+type Resolved struct {
+	Name, RepoURL, Chart, ReleaseName, Namespace, Version string
+	// Values are the chart's Helm values; never nil.
+	Values map[string]any
+	// Protected makes apply refuse to remove the addon without
+	// --allow-remove (recorded on the proxy as hydra.io/protected).
+	Protected bool
+	// Catalogued marks the deprecated name-only form.
+	Catalogued bool
+}
+
+// FromCatalogue resolves a catalogue addon at a version with resolved params.
+func (a Addon) FromCatalogue(version string, params map[string]any) Resolved {
+	values := map[string]any{}
+	if a.Values != nil {
+		values = a.Values(params)
+	}
+	return Resolved{
+		Name: a.Name, RepoURL: a.RepoURL, Chart: a.Chart, ReleaseName: a.ReleaseName, Namespace: a.Namespace,
+		Version: version, Values: values, Protected: a.Protected, Catalogued: true,
+	}
 }
 
 // Lookup returns the named addon.
