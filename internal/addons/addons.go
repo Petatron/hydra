@@ -153,9 +153,13 @@ type Resolved struct {
 
 // FromCatalogue resolves a catalogue addon at a version with resolved params.
 func (a Addon) FromCatalogue(version string, params map[string]any) Resolved {
+	values := map[string]any{}
+	if a.Values != nil {
+		values = a.Values(params)
+	}
 	return Resolved{
 		Name: a.Name, RepoURL: a.RepoURL, Chart: a.Chart, ReleaseName: a.ReleaseName, Namespace: a.Namespace,
-		Version: version, Values: a.Values(params), Protected: a.Protected, Catalogued: true,
+		Version: version, Values: values, Protected: a.Protected, Catalogued: true,
 	}
 }
 

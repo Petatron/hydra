@@ -85,14 +85,26 @@ func (m *Manager) Reinstalls(ctx context.Context, objs []*unstructured.Unstructu
 		if len(changed) == 0 {
 			continue
 		}
-		addon := live.GetLabels()[render.AddonLabelKey]
-		entry, known := lookupAddon(addon)
+		// Protection is the live proxy's, or the rendered one's when this
+		// edit protects it: a live proxy without hydra's addon label (made
+		// or relabelled by hand) is judged as uncatalogued, so it is
+		// protected unless its own hydra.io/protected says "false". The
+		// addon's name, for the flag and the messages, falls back to the
+		// rendered proxy's label.
+		liveAddon := live.GetLabels()[render.AddonLabelKey]
+		entry, known := lookupAddon(liveAddon)
+		addon := liveAddon
+		if addon == "" {
+			addon = o.GetLabels()[render.AddonLabelKey]
+		}
+		rendered, renderedKnown := lookupAddon(o.GetLabels()[render.AddonLabelKey])
 		r := Reinstall{Name: o.GetNamespace() + "/" + o.GetName(), Addon: addon, Changed: changed}
 		switch {
-		case known && entry.CNI:
+		case (known && entry.CNI) || rendered.CNI:
 			r.Refused = true
 			r.Why = fmt.Sprintf("this is the CNI (%s): CAAPH would uninstall it from the running cluster before installing it again, so no flag allows it", addon)
-		case !proxyProtected(live, entry, known):
+		// Protection declared in the same edit as the change counts too.
+		case !proxyProtected(live, entry, known) && !proxyProtected(o, rendered, renderedKnown):
 			r.Why = "CAAPH uninstalls the release and installs it afresh; it is unprotected, so apply goes ahead"
 		case addon != "" && slices.Contains(allowRemove, addon):
 			r.Why = "CAAPH uninstalls the release and installs it afresh; allowed by --allow-remove=" + addon

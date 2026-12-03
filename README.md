@@ -456,10 +456,11 @@ them from a host that reaches the API, or through your own `ssh -L`.
   | No longer in hydra.yaml | `apply` |
   |---|---|
   | hydra's `HelmChartProxy` for a removed addon (`<cluster>-<addon>`; deleting it uninstalls the addon) | deletes it if the proxy is labelled `hydra.io/protected: "false"` (an unlabelled proxy, from an older hydra, is judged by the catalogue, and an addon it does not know counts as protected); a protected addon only with `--allow-remove=<addon>`, otherwise apply refuses before writing anything |
-  | Any other proxy labelled for the cluster (a duplicate, one made by hand) | refuses unless named as `--allow-remove=proxy/<name>`: a duplicate shares the release of the addon hydra.yaml still lists |
+  | hydra's proxy for an addon renamed in hydra.yaml that keeps its release (`releaseName` and `namespace`) | refuses, even with `--allow-remove`: deleting it uninstalls the release the renamed addon uses |
+  | Any other proxy labelled for the cluster (a duplicate, one made by hand) | refuses unless named as `--allow-remove=proxy/<name>`: a duplicate shares the release of an addon hydra.yaml still lists, so deleting it uninstalls that release |
   | A superseded machine or bootstrap template | deletes it once no machine, MachineSet or control plane uses it (a later apply removes one still in use) |
   | A node pool (`MachineDeployment`) | keeps it unless named with `--prune-pools=<pool>`, because deleting it deletes its machines and VMs; a value that names more than one removed pool (a pool name can equal another pool's MachineDeployment name) refuses, and `plan` prints a value that names each alone |
-  | The CNI's `HelmChartProxy` (`<cluster>-cilium`), or any proxy labelled for the CNI | refuses, even with `--allow-remove`: removing it uninstalls Cilium from the running cluster |
+  | The CNI's `HelmChartProxy` (`<cluster>-cilium`), or any proxy labelled for the CNI or installing its release | refuses, even with `--allow-remove`: removing it uninstalls Cilium from the running cluster |
   | The control plane, `HydraCluster`, health check, the old CNI ClusterResourceSet and ConfigMap | never |
 
   `plan` takes `--prune-pools` and `--allow-remove` too, to show exactly what `apply` with them would

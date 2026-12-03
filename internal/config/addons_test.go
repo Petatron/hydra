@@ -79,6 +79,12 @@ func TestFullAddonRejects(t *testing.T) {
 		{"underscore in a chart name", "chart: keda", "chart: my_keda", "is not a chart name"},
 		{"upper-case OCI scheme", "https://kedacore.github.io/charts", "OCI://ghcr.io/kedacore/charts", "must be an https://"},
 		{"protected on a catalogue name", "      repoURL: https://kedacore.github.io/charts\n      chart: keda\n", "", "names a catalogue addon, which takes only version and params"},
+		{"empty host with a port", "https://kedacore.github.io/charts", "https://:443/charts", "must be an https://"},
+		{"space in the URL", "https://kedacore.github.io/charts", "https://kedacore.github.io/my charts", "must be an https://"},
+		{"bare ? in the URL", "/charts\n", "/charts?\n", "query or fragment"},
+		{"bare # in the URL", "/charts\n", "/charts#\n", "query or fragment"},
+		{"double dot in a chart name", "chart: keda", "chart: a..b", "is not a chart name"},
+		{"dot-dash in a chart name", "chart: keda", "chart: a.-b", "is not a chart name"},
 		{"unknown field", "namespace: keda\n", "namespace: keda\n      valuesFile: x.yaml\n", "unknown field"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

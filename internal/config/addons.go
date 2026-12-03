@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
@@ -134,8 +135,9 @@ func (c *ClusterConfig) validateAddons(errs *fieldErrors) {
 		key := r.Namespace + "/" + r.ReleaseName
 		if other, dup := releases[key]; dup {
 			errs.add(field, "installs release %s in namespace %s, as %s does; two proxies would fight over one release", r.ReleaseName, r.Namespace, other)
+		} else {
+			releases[key] = field
 		}
-		releases[key] = field
 	}
 }
 
@@ -167,7 +169,7 @@ func validateFullAddon(errs *fieldErrors, field string, a AddonSpec) bool {
 	n := len(*errs)
 	if a.RepoURL == "" && a.Chart == "" {
 		if _, ok := addons.Lookup(a.Name); ok {
-			errs.add(field, "%s names a catalogue addon, which takes only version and params; protected, values, namespace and releaseName belong to a full entry (validate prints the full entry for %s)", a.Name, a.Name)
+			errs.add(field, "%s names a catalogue addon, which takes only version and params; protected, values, namespace and releaseName belong to a full entry, which also sets repoURL and chart. Drop those fields and hydra validate prints the full entry for %s", a.Name, a.Name)
 			return false
 		}
 	}
@@ -180,19 +182,19 @@ func validateFullAddon(errs *fieldErrors, field string, a AddonSpec) bool {
 		errs.add(field+".repoURL", "is required: an https:// Helm repository or an oci:// registry")
 	// CAAPH tells an OCI registry from a Helm repository by the literal,
 	// lower-case prefix "oci://", so the scheme is checked as written.
-	case err != nil || (!strings.HasPrefix(a.RepoURL, "https://") && !strings.HasPrefix(a.RepoURL, "oci://")) || u.Host == "":
+	case err != nil || (!strings.HasPrefix(a.RepoURL, "https://") && !strings.HasPrefix(a.RepoURL, "oci://")) || u.Hostname() == "" || strings.ContainsFunc(a.RepoURL, unicode.IsSpace):
 		errs.add(field+".repoURL", "must be an https:// Helm repository or an oci:// registry, got %q", a.RepoURL)
 	case u.User != nil:
 		// Rendered output is shareable (rules: never render secrets).
 		errs.add(field+".repoURL", "must not carry credentials; private repositories are not supported yet")
-	case u.RawQuery != "" || u.Fragment != "":
+	case u.RawQuery != "" || u.ForceQuery || strings.Contains(a.RepoURL, "#"):
 		errs.add(field+".repoURL", "must not carry a query or fragment, got %q", a.RepoURL)
 	}
 	switch {
 	case a.Chart == "":
 		errs.add(field+".chart", "is required")
-	case !chartNameRE.MatchString(a.Chart):
-		errs.add(field+".chart", "%q is not a chart name (lowercase letters, digits, '-', '.', '_')", a.Chart)
+	case !chartNameRE.MatchString(a.Chart) || len(validation.IsDNS1123Subdomain(a.Chart)) > 0:
+		errs.add(field+".chart", "%q is not a chart name CAAPH can use: it names objects, so lowercase letters, digits, '-' and '.', starting and ending with a letter or digit, with no '..', '.-' or '-.'", a.Chart)
 	}
 	switch {
 	case a.Version == "":

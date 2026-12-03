@@ -27,6 +27,20 @@ func addonProxy(addon, protected, repo, chart, ns, release string) *unstructured
 	return o
 }
 
+// unlabelled drops hydra's addon label from a proxy.
+func unlabelled(o *unstructured.Unstructured) *unstructured.Unstructured {
+	l := o.GetLabels()
+	delete(l, render.AddonLabelKey)
+	o.SetLabels(l)
+	return o
+}
+
+// renamed gives a rendered proxy the name of a live one.
+func renamed(o *unstructured.Unstructured, name string) *unstructured.Unstructured {
+	o.SetName(name)
+	return o
+}
+
 // PET-108: CAAPH uninstalls and reinstalls a release whose proxy changes its
 // chart, repository, release name or namespace, so create and apply refuse
 // that for a protected addon unless --allow-remove names it, and always for
@@ -40,6 +54,10 @@ func TestReinstalls(t *testing.T) {
 		addonProxy("plain", "", "https://example.test/charts", "plain", "plain", "plain"),
 		addonProxy("guarded", "", "https://example.test/charts", "guarded", "guarded", "guarded"),
 		addonProxy("cilium", "true", "https://helm.cilium.io", "cilium", "kube-system", "cilium"),
+		// Live proxies without hydra's addon label (made or relabelled by
+		// hand), each rendered below as an addon of hydra's.
+		unlabelled(addonProxy("bare-cni", "false", "https://helm.cilium.io", "cilium", "kube-system", "cilium")),
+		unlabelled(addonProxy("adopted", "", "https://example.test/charts", "adopted", "adopted", "adopted")),
 	}
 	m := &Manager{C: fake.NewClientBuilder().WithScheme(scheme(t)).WithObjects(live...).Build()}
 	for _, tc := range []struct {
@@ -58,10 +76,18 @@ func TestReinstalls(t *testing.T) {
 		// The live label decides, not the rendered one: un-protecting and
 		// reinstalling in one apply is refused.
 		{"live protected, rendered unprotected", addonProxy("keda", "false", "https://kedacore.github.io/charts", "keda", "other", "keda"), nil, "refused", ""},
+		{"protected in the same edit as the change", addonProxy("demo", "true", "https://example.test/charts", "demo2", "demo", "demo"), nil, "refused", "--allow-remove=demo"},
 		{"unprotected, chart changed", addonProxy("demo", "false", "https://example.test/charts", "demo2", "demo", "demo"), nil, "reinstall", "unprotected"},
 		{"unlabelled, unprotected in the catalogue", addonProxy("plain", "false", "https://other.test", "plain", "plain", "plain"), nil, "reinstall", ""},
 		{"unlabelled, protected in the catalogue", addonProxy("guarded", "true", "https://other.test", "guarded", "guarded", "guarded"), nil, "refused", ""},
 		{"the CNI, even allowed", addonProxy("cilium", "true", "https://mirror.test/cilium", "cilium", "kube-system", "cilium"), []string{"cilium"}, "refused", "this is the CNI"},
+		// The rendered proxy's label names the CNI even when the live one
+		// lost it, and its own "false" does not unprotect it.
+		{"the CNI, live unlabelled", renamed(addonProxy("cilium", "true", "https://mirror.test/cilium", "cilium", "kube-system", "cilium"), "c-bare-cni"), nil, "refused", "this is the CNI"},
+		// An unlabelled live proxy is protected, and named by the rendered
+		// label in the message and for the flag.
+		{"live unlabelled, protected", renamed(addonProxy("keda", "false", "https://example.test/charts", "adopted", "moved", "adopted"), "c-adopted"), nil, "refused", "--allow-remove=keda"},
+		{"live unlabelled, allowed by the rendered name", renamed(addonProxy("keda", "false", "https://example.test/charts", "adopted", "moved", "adopted"), "c-adopted"), []string{"keda"}, "reinstall", "allowed by --allow-remove=keda"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rs, err := m.Reinstalls(ctx, []*unstructured.Unstructured{tc.rendered}, tc.allow)

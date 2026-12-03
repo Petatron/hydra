@@ -358,24 +358,64 @@ func TestTemplatesInUseFailsClosed(t *testing.T) {
 	}
 }
 
+// withRelease sets a proxy's release fields; ns "" leaves spec.namespace
+// unset.
+func withRelease(o *unstructured.Unstructured, ns, release string) *unstructured.Unstructured {
+	if ns != "" {
+		_ = unstructured.SetNestedField(o.Object, ns, "spec", "namespace")
+	}
+	_ = unstructured.SetNestedField(o.Object, release, "spec", "releaseName")
+	return o
+}
+
 // PET-108: renaming an addon that keeps its release must not uninstall the
 // release the renamed addon now uses, whatever the flags.
 func TestClassifyKeepsAReleaseStillRendered(t *testing.T) {
 	withCatalogue(t)
-	old := protectedProxy("c-keda", "keda", "false")
-	_ = unstructured.SetNestedField(old.Object, "keda", "spec", "namespace")
-	_ = unstructured.SetNestedField(old.Object, "keda", "spec", "releaseName")
+	old := withRelease(protectedProxy("c-keda", "keda", "false"), "keda", "keda")
 	pc := pruneContext{cluster: "c", renderedAddons: map[string]bool{"keda2": true}, renderedReleases: map[string]string{"keda/keda": "keda2"}}
 	for _, opts := range []PruneOptions{{}, {AllowRemove: []string{"keda"}}, {AllowRemove: []string{"proxy/c-keda"}}} {
+		pc.opts = opts
 		got := classify(old, pc)
 		if got.Action != PruneRefused || !strings.Contains(got.Why, "addon keda2 in hydra.yaml uses") {
 			t.Errorf("%+v: %s %s", opts, got.Action, got.Why)
 		}
-		pc.opts = opts
 	}
-	// Another release is judged as before.
+	// Another release is judged as before: hydra's proxy for an unprotected
+	// addon is deleted without a flag.
+	pc.opts = PruneOptions{}
 	pc.renderedReleases = map[string]string{"keda/other": "keda2"}
 	if got := classify(old, pc); got.Action != PruneDelete {
 		t.Errorf("unrelated release: %s %s", got.Action, got.Why)
+	}
+}
+
+// A duplicate of a release hydra.yaml still declares (hand-made, or copied
+// from hydra's proxy) is refused whatever its addon label, unless named as
+// proxy/<name>; a proxy without spec.namespace is in CAAPH's "default".
+func TestClassifyDuplicateOfARenderedRelease(t *testing.T) {
+	withCatalogue(t)
+	pc := pruneContext{cluster: "c", renderedAddons: map[string]bool{"keda": true}, renderedReleases: map[string]string{"keda/keda": "keda", "default/demo": "demo", "kube-system/cilium": "cilium"}}
+	for _, tc := range []struct {
+		name  string
+		o     *unstructured.Unstructured
+		allow []string
+		want  PruneAction
+		why   string
+	}{
+		{"copy labelled for another addon", withRelease(protectedProxy("c-keda-copy", "other", "false"), "keda", "keda"), nil, PruneRefused, "--allow-remove=proxy/c-keda-copy"},
+		{"unlabelled copy", withRelease(proxy("hand-made", ""), "keda", "keda"), nil, PruneRefused, "another proxy for release keda/keda, which addon keda"},
+		{"copy named by proxy", withRelease(protectedProxy("c-keda-copy", "other", "false"), "keda", "keda"), []string{"proxy/c-keda-copy"}, PruneDelete, "keda/keda, which addon keda in hydra.yaml uses"},
+		{"copy named by addon only", withRelease(protectedProxy("c-keda-copy", "other", "false"), "keda", "keda"), []string{"other"}, PruneRefused, ""},
+		{"no namespace is default", withRelease(proxy("hand-made", ""), "", "demo"), nil, PruneRefused, "default/demo"},
+		{"copy of the CNI's release, named by proxy", withRelease(proxy("hand-made", ""), "kube-system", "cilium"), []string{"proxy/hand-made"}, PruneRefused, "is the CNI's"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pc.opts = PruneOptions{AllowRemove: tc.allow}
+			got := classify(tc.o, pc)
+			if got.Action != tc.want || !strings.Contains(got.Why, tc.why) {
+				t.Errorf("%s %s", got.Action, got.Why)
+			}
+		})
 	}
 }

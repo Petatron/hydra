@@ -201,20 +201,34 @@ func classifyProxy(o *unstructured.Unstructured, pc pruneContext) (PruneAction, 
 	allowedProxy := slices.Contains(pc.opts.AllowRemove, byProxy)
 	hydras := name != "" && o.GetName() == render.AddonName(pc.cluster, name)
 	entry, known := lookupAddon(name)
+	release := proxyRelease(o)
+	sharer := pc.renderedReleases[release]
 	switch {
 	case known && entry.CNI:
 		// No flag removes the CNI (ADR-002 decision 4). Any proxy labelled
 		// for it may share its release, so none is removed on its own.
 		return PruneRefused, fmt.Sprintf("this is the CNI (%s): removing its proxy uninstalls %s from the running cluster, and nodes still read Ready, so apply never removes it, not even with --allow-remove. Put spec.network.cni: hydra back; handing it to another tool is a break-glass procedure (README, \"Leaving hydra's Cilium\")", name, name)
-	case pc.renderedReleases[proxyRelease(o)] != "":
-		// Renaming an addon, or a second proxy for a release hydra.yaml
-		// declares: deleting this one uninstalls the release the rendered
-		// addon uses (PET-108), so no flag removes it.
-		return PruneRefused, fmt.Sprintf("its release %s is the one addon %s in hydra.yaml uses: deleting this proxy uninstalls that release, so apply never removes it, not even with --allow-remove. Renaming an addon that keeps its release is not supported; keep the old name, or give the new addon its own releaseName (a fresh install)", proxyRelease(o), pc.renderedReleases[proxyRelease(o)])
+	case sharer != "" && sharesCNI(sharer):
+		// A proxy for the CNI's release, whatever its labels: deleting it
+		// uninstalls the CNI, so no flag removes it (ADR-002 decision 4).
+		return PruneRefused, fmt.Sprintf("its release %s is the CNI's (%s): deleting this proxy uninstalls it from the running cluster, so apply never removes it, not even with --allow-remove. Remove it by hand only by the break-glass procedure (README, \"Leaving hydra's Cilium\")", release, sharer)
+	case hydras && sharer != "":
+		// hydra's own proxy for an addon renamed in hydra.yaml that keeps
+		// its release: deleting it uninstalls the release the renamed addon
+		// uses (PET-108), so no flag removes it.
+		return PruneRefused, fmt.Sprintf("its release %s is the one addon %s in hydra.yaml uses: deleting this proxy uninstalls that release, so apply never removes it, not even with --allow-remove. Renaming an addon that keeps its release is not supported; keep the old name, or give the new addon its own releaseName (a fresh install)", release, sharer)
 	case allowedProxy && !hydras:
 		// proxy/<name> is for proxies hydra did not make. hydra's own proxy
 		// for a protected or uncatalogued addon still needs the addon named.
-		return PruneDelete, "removal allowed by --allow-remove=" + byProxy + "; deleting the proxy uninstalls its release"
+		why := "removal allowed by --allow-remove=" + byProxy + "; deleting the proxy uninstalls its release"
+		if sharer != "" {
+			why += fmt.Sprintf(" %s, which addon %s in hydra.yaml uses", release, sharer)
+		}
+		return PruneDelete, why
+	case sharer != "":
+		// A duplicate (by hand, or copied from hydra's proxy) of a release
+		// hydra.yaml still declares, whatever its addon label says.
+		return PruneRefused, fmt.Sprintf("another proxy for release %s, which addon %s in hydra.yaml uses; deleting it would uninstall that release. Remove it by hand, or pass --allow-remove=%s", release, sharer, byProxy)
 	case name != "" && pc.renderedAddons[name]:
 		return PruneRefused, fmt.Sprintf("another proxy for addon %s, which hydra.yaml still lists; deleting it would uninstall the release the addon uses. Remove it by hand, or pass --allow-remove=%s", name, byProxy)
 	case !hydras:
@@ -239,9 +253,21 @@ func proxyProtected(o *unstructured.Unstructured, entry addons.Addon, known bool
 	return !known || entry.Protected
 }
 
-// proxyRelease is a HelmChartProxy's release, as namespace/releaseName.
+// proxyRelease is a HelmChartProxy's release, as namespace/releaseName. An
+// unset namespace is CAAPH's default, "default". A proxy without a release
+// name has CAAPH generate one, which no rendered proxy shares.
 func proxyRelease(o *unstructured.Unstructured) string {
-	return proxySpec(o, "namespace") + "/" + proxySpec(o, "releaseName")
+	ns := proxySpec(o, "namespace")
+	if ns == "" {
+		ns = "default"
+	}
+	return ns + "/" + proxySpec(o, "releaseName")
+}
+
+// sharesCNI reports whether a rendered addon is the CNI.
+func sharesCNI(addon string) bool {
+	entry, ok := lookupAddon(addon)
+	return ok && entry.CNI
 }
 
 // lookupAddon finds a catalogue entry; tests replace it to cover protected
