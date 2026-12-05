@@ -265,10 +265,13 @@ func build(in Input) (*data, error) {
 
 // checkAutoscalerPrefixes refuses a cluster hydra runs the autoscaler for
 // while another cluster in its namespace, the management cluster included,
-// has a name starting <cluster>-. The guard pins the autoscaler's scale
-// rights to its pools' exact MachineDeployment names, <cluster>-<pool>; with
-// such a neighbour one of those names could be the neighbour's (edge with
-// pool gpu-w, edge-gpu with pool w), so the autoscaler would scale it.
+// has a name that starts with its name plus "-", or that its own name starts
+// with. The guard pins the autoscaler's scale rights to its pools' exact
+// MachineDeployment names, <cluster>-<pool>, and either way round one of
+// those names could be the neighbour's: edge with pool gpu-w and edge-gpu
+// with pool w both render edge-gpu-w, whichever of the two is autoscaled.
+// Decided on names, not today's pools, so adding a pool later cannot
+// introduce a collision the access file was rendered without.
 func checkAutoscalerPrefixes(in Input, mg *config.ClusterConfig) error {
 	all := append([]*config.ClusterConfig{mg}, in.Clusters...)
 	for _, c := range in.Clusters {
@@ -276,8 +279,11 @@ func checkAutoscalerPrefixes(in Input, mg *config.ClusterConfig) error {
 			continue
 		}
 		for _, o := range all {
-			if o.Metadata.Namespace == c.Metadata.Namespace && strings.HasPrefix(o.Metadata.Name, c.Metadata.Name+"-") {
-				return fmt.Errorf("cluster %s: hydra runs its Cluster Autoscaler, which may scale MachineDeployments named %s-<pool>, and cluster %s in the same namespace %s has a name starting so too, so one of its MachineDeployments could share such a name; rename one, or move it to another namespace", c.Metadata.Name, c.Metadata.Name, o.Metadata.Name, c.Metadata.Namespace)
+			if o == c || o.Metadata.Namespace != c.Metadata.Namespace {
+				continue
+			}
+			if strings.HasPrefix(o.Metadata.Name, c.Metadata.Name+"-") || strings.HasPrefix(c.Metadata.Name, o.Metadata.Name+"-") {
+				return fmt.Errorf("cluster %s: hydra runs its Cluster Autoscaler, which may scale MachineDeployments named %s-<pool>, and cluster %s in the same namespace %s has a name that one of the two starts with plus \"-\", so a MachineDeployment of each could share a name; rename one, or move it to another namespace", c.Metadata.Name, c.Metadata.Name, o.Metadata.Name, c.Metadata.Namespace)
 			}
 		}
 	}

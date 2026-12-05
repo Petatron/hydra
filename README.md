@@ -592,8 +592,8 @@ check it against a fresh render. `render` refuses:
   `-f`, since that would grant write rights beside it without planning it;
 - a management cluster with no endpoint;
 - a cluster that runs hydra's autoscaler while another cluster in its namespace has a name
-  starting `<name>-`: their MachineDeployment names could collide (`edge` with pool `gpu-w`,
-  `edge-gpu` with pool `w`).
+  starting `<name>-`, or a name its own starts with plus `-`: their MachineDeployment names could
+  collide (`edge` with pool `gpu-w` and `edge-gpu` with pool `w`), whichever is autoscaled.
 
 ```bash
 hydra ci init --management clusters/mgmt/hydra.yaml \

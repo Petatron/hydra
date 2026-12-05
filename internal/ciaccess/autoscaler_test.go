@@ -117,21 +117,22 @@ func TestRenderRefusesAnAutoscalerPrefixShared(t *testing.T) {
 		clusters []*config.ClusterConfig
 	}{
 		{"another workload", []*config.ClusterConfig{workload(t, "edge", "team-a", autoscaled), workload(t, "edge-gpu", "team-a", "")}},
+		{"the other way round", []*config.ClusterConfig{workload(t, "edge-gpu", "team-a", autoscaled), workload(t, "edge", "team-a", "")}},
 		{"the management cluster", []*config.ClusterConfig{mustParse(t, strings.Replace(mgmtDoc, "name: mgmt", "name: hub-mgmt", 1)), workload(t, "hub", "default", autoscaled)}},
 	} {
 		in := Input{Management: mg, Clusters: tc.clusters}
 		if tc.name == "the management cluster" {
 			in.Management = tc.clusters[0]
 		}
-		if _, err := Render(in); err == nil || !strings.Contains(err.Error(), "could share such a name") {
+		if _, err := Render(in); err == nil || !strings.Contains(err.Error(), "could share a name") {
 			t.Errorf("%s: got %v", tc.name, err)
 		}
 	}
-	// Apart in namespaces, or the other way round, they are fine.
+	// Apart in namespaces, or with neither autoscaled by hydra, they are fine.
 	if _, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{workload(t, "edge", "team-a", autoscaled), workload(t, "edge-gpu", "team-b", "")}}); err != nil {
 		t.Error(err)
 	}
-	if _, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{workload(t, "edge", "team-a", ""), workload(t, "edge-gpu", "team-a", autoscaled)}}); err != nil {
+	if _, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{workload(t, "edge", "team-a", ""), workload(t, "edge-gpu", "team-a", "")}}); err != nil {
 		t.Error(err)
 	}
 }
