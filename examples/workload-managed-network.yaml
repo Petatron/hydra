@@ -1,6 +1,8 @@
-# A workload cluster on a network Hydra creates and owns, with two node pools:
-# one fixed, one Cluster Autoscaler sizes between zero and six. The endpoint is chosen by
-# Hydra on the managed network, and the hypervisor is named per cluster.
+# A workload cluster on a network Hydra creates and owns, with two node pools
+# Cluster Autoscaler sizes: one that only grows (two to three nodes, never
+# scaled down), one between zero and six. hydra runs the cluster's Cluster
+# Autoscaler on the management cluster. The endpoint is chosen by Hydra on the
+# managed network, and the hypervisor is named per cluster.
 apiVersion: hydra.io/v1alpha1
 kind: ClusterConfig
 metadata:
@@ -27,12 +29,15 @@ spec:
     diskSize: 40Gi
   nodePools:
     - name: system
-      replicas: 2
       vcpus: 2
       memory: 4Gi
       diskSize: 40Gi
       labels:
         hydra.io/pool: system
+      autoscaling:
+        min: 2
+        max: 3
+        scaleDown: false                # the autoscaler adds nodes here, never removes them
     - name: compute
       vcpus: 4
       memory: 8Gi
@@ -42,6 +47,10 @@ spec:
       autoscaling:
         min: 0
         max: 6
+  # Who runs Cluster Autoscaler for the autoscaled pools: hydra (the default)
+  # renders it on the management cluster, pinned to the Kubernetes minor;
+  # external leaves it to you.
+  autoscaler: hydra
   # Addons, each installed and kept in step by Cluster API Add-on Provider
   # Helm on the management cluster (ADR-002, amended by PET-108). Declare a
   # chart in full: hydra installs it as written and does not vet it. A full

@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -46,6 +47,19 @@ const (
 	// from the live proxy, because by then hydra.yaml no longer lists the
 	// addon; a proxy without it is judged by the catalogue, or protected.
 	ProtectedLabelKey = "hydra.io/protected"
+	// ScaleDownLabelKey is "false" on the Machines of a pool with
+	// autoscaling.scaleDown: false. The management cluster's
+	// MachinePolicyName policy refuses the autoscaler's delete mark on them.
+	ScaleDownLabelKey = "hydra.io/scale-down"
+	// MachinePolicyName is the admission policy, rendered by `hydra ci
+	// render` and applied by a person, that fences what any cluster's
+	// autoscaler may change on Machines (PET-110).
+	MachinePolicyName = "hydra-cluster-autoscaler-machines"
+	// MachinePolicyVersionKey on that policy says which version of it is
+	// applied; apply refuses to run the autoscaler beside any other.
+	MachinePolicyVersionKey = "hydra.io/policy-version"
+	// MachinePolicyVersion changes whenever the policy's rules do.
+	MachinePolicyVersion = "1"
 )
 
 // KindHelmChartProxy is CAAPH's per-addon object.
@@ -78,11 +92,23 @@ func OperatorReplicas(c *config.ClusterConfig) int {
 var (
 	//go:embed templates/cluster.yaml.tmpl
 	clusterTemplate string
+	//go:embed templates/autoscaler.yaml.tmpl
+	autoscalerTemplate string
+	//go:embed templates/machine-policy.yaml.tmpl
+	machinePolicyTemplate string
 
 	tmpl = template.Must(template.New("cluster").
 		Funcs(template.FuncMap{"q": strconv.Quote, "nodeSetupArgs": newNodeSetupArgs, "indent": indentLines}).
 		Option("missingkey=error").
 		Parse(clusterTemplate))
+	machinePolicyTmpl = template.Must(template.New("machine-policy").
+				Funcs(template.FuncMap{"q": strconv.Quote}).
+				Option("missingkey=error").
+				Parse(machinePolicyTemplate))
+	autoscalerTmpl = template.Must(template.New("autoscaler").
+			Funcs(template.FuncMap{"q": strconv.Quote, "list": quotedList}).
+			Option("missingkey=error").
+			Parse(autoscalerTemplate))
 )
 
 // Options carries what is not part of hydra.yaml.
@@ -117,9 +143,10 @@ type data struct {
 	KubeVIPImage          string
 	// CNILabelKey is empty when hydra installs no CNI (cni: external), so
 	// the Cluster carries no label for a ClusterResourceSet to select.
-	CNILabelKey     string
-	ClusterLabelKey string
-	Pools           []pool
+	CNILabelKey       string
+	ClusterLabelKey   string
+	ScaleDownLabelKey string
+	Pools             []pool
 	// AuthConfig is the API server's AuthenticationConfiguration, empty
 	// without spec.controlPlane.authentication.
 	AuthConfig     string
@@ -173,6 +200,7 @@ func Render(c *config.ClusterConfig, opts Options) ([]byte, error) {
 		PreDrainScriptBudget:  preDrainScriptBudget,
 		KubectlRequestTimeout: kubectlRequestTimeout,
 		ClusterLabelKey:       ClusterLabelKey,
+		ScaleDownLabelKey:     ScaleDownLabelKey,
 	}
 	if HydraCNI(c) {
 		d.CNILabelKey = CNILabelKey
@@ -223,6 +251,13 @@ func Render(c *config.ClusterConfig, opts Options) ([]byte, error) {
 	if err := tmpl.Execute(&out, d); err != nil {
 		return nil, fmt.Errorf("rendering cluster manifests: %w", err)
 	}
+	if c.Spec.RunsAutoscaler() {
+		ca, err := renderAutoscaler(c)
+		if err != nil {
+			return nil, err
+		}
+		out.Write(ca)
+	}
 	if HydraCNI(c) {
 		cni, err := renderCilium(c)
 		if err != nil {
@@ -236,6 +271,123 @@ func Render(c *config.ClusterConfig, opts Options) ([]byte, error) {
 	}
 	out.Write(add)
 	return out.Bytes(), nil
+}
+
+// autoscalerData is what templates/autoscaler.yaml.tmpl reads.
+type autoscalerData struct {
+	Name, Namespace, ClusterLabelKey string
+	AutoscalerName, AutoscalerImage  string
+	KubeconfigSecret, MachinePolicy  string
+	// ScaledPools are the autoscaled pools' MachineDeployments, the only
+	// ones whose scale the autoscaler may write. Never empty: render runs
+	// the autoscaler only for a cluster with an autoscaled pool, and an
+	// empty resourceNames would grant every MachineDeployment's scale.
+	ScaledPools []string
+	// Args are the autoscaler's arguments, from AutoscalerArgs.
+	Args []string
+	// MountPath, CPURequest, MemoryRequest, MemoryLimit: the Autoscaler*
+	// constants.
+	MountPath, CPURequest, MemoryRequest, MemoryLimit string
+}
+
+// AutoscalerArgs are the arguments of a cluster's Cluster Autoscaler. The
+// management side must stay the pod's own ServiceAccount, which the machine
+// policy fences: --cloud-config, or dropping the authoritative flag, would
+// point it at the workload cluster's admin kubeconfig, the same server
+// after a pivot. hydra-ci-guard therefore admits exactly these.
+func AutoscalerArgs(namespace, cluster string) []string {
+	return []string{
+		"--cloud-provider=clusterapi",
+		"--kubeconfig=" + AutoscalerKubeconfigPath,
+		"--clusterapi-cloud-config-authoritative",
+		"--node-group-auto-discovery=clusterapi:namespace=" + namespace + ",clusterName=" + cluster,
+		"--skip-nodes-with-local-storage=true",
+		"--v=4",
+	}
+}
+
+// The autoscaler's kubeconfig mount and resources, which hydra-ci-guard pins:
+// a mount elsewhere could shadow the ServiceAccount's CA file, and unbounded
+// requests or no memory limit would crowd out the management cluster's
+// controllers.
+const (
+	// AutoscalerMountPath is where the workload kubeconfig Secret is mounted.
+	AutoscalerMountPath = "/etc/kubernetes/workload"
+	// AutoscalerKubeconfigPath is the kubeconfig in it (the Secret's key value).
+	AutoscalerKubeconfigPath = AutoscalerMountPath + "/value"
+	AutoscalerCPURequest     = "100m"
+	AutoscalerMemoryRequest  = "300Mi"
+	AutoscalerMemoryLimit    = "500Mi"
+)
+
+// ScaledPools are the MachineDeployments of c's autoscaled pools, the only
+// ones its Cluster Autoscaler may scale.
+func ScaledPools(c *config.ClusterConfig) []string {
+	pools := c.Spec.AutoscaledPools()
+	names := make([]string, 0, len(pools))
+	for _, p := range pools {
+		names = append(names, c.Metadata.Name+"-"+p.Name)
+	}
+	return names
+}
+
+// renderAutoscaler returns the cluster's Cluster Autoscaler objects for the
+// management cluster (PET-110).
+func renderAutoscaler(c *config.ClusterConfig) ([]byte, error) {
+	image, ok := addons.ClusterAutoscalerImage(c.Spec.KubernetesMinor())
+	if !ok {
+		return nil, fmt.Errorf("no Cluster Autoscaler is pinned for Kubernetes %s", c.Spec.KubernetesMinor())
+	}
+	d := autoscalerData{
+		Name:             c.Metadata.Name,
+		Namespace:        c.Metadata.Namespace,
+		ClusterLabelKey:  ClusterLabelKey,
+		AutoscalerName:   config.AutoscalerName(c.Metadata.Name),
+		AutoscalerImage:  image,
+		KubeconfigSecret: KubeconfigSecret(c.Metadata.Name),
+		MachinePolicy:    MachinePolicyName,
+	}
+	d.ScaledPools = ScaledPools(c)
+	d.Args = AutoscalerArgs(c.Metadata.Namespace, c.Metadata.Name)
+	d.MountPath, d.CPURequest, d.MemoryRequest, d.MemoryLimit = AutoscalerMountPath, AutoscalerCPURequest, AutoscalerMemoryRequest, AutoscalerMemoryLimit
+	if len(d.ScaledPools) == 0 {
+		return nil, errors.New("rendering the autoscaler for a cluster with no autoscaled pool")
+	}
+	var out bytes.Buffer
+	if err := autoscalerTmpl.Execute(&out, d); err != nil {
+		return nil, fmt.Errorf("rendering the autoscaler: %w", err)
+	}
+	return out.Bytes(), nil
+}
+
+// MachinePolicy is the management cluster's admission policy, and its
+// binding, that fences what every cluster's autoscaler may change on Machines
+// (MachinePolicyName). It is the same for every cluster.
+func MachinePolicy() []byte {
+	var out bytes.Buffer
+	if err := machinePolicyTmpl.Execute(&out, map[string]string{
+		"Name":         MachinePolicyName,
+		"VersionKey":   MachinePolicyVersionKey,
+		"Version":      MachinePolicyVersion,
+		"Suffix":       config.AutoscalerSuffix,
+		"ScaleDownKey": ScaleDownLabelKey,
+	}); err != nil {
+		panic(err) // a constant template with constant input
+	}
+	return out.Bytes()
+}
+
+// KubeconfigSecret is the Secret Cluster API keeps a cluster's admin
+// kubeconfig in, under the key "value".
+func KubeconfigSecret(cluster string) string { return cluster + "-kubeconfig" }
+
+// quotedList is a YAML flow-sequence body of double-quoted strings.
+func quotedList(items []string) string {
+	q := make([]string, len(items))
+	for i, s := range items {
+		q[i] = strconv.Quote(s)
+	}
+	return strings.Join(q, ", ")
 }
 
 // helmChartProxy is the part of CAAPH's HelmChartProxy render writes.

@@ -1,0 +1,149 @@
+{{- /* The cluster's Cluster Autoscaler, on the management cluster (PET-110). */ -}}
+---
+# Cluster Autoscaler for {{ .Name }}, run by hydra on the management cluster
+# in the cluster's namespace (spec.autoscaler: hydra). It reads and scales
+# {{ .Name }}'s MachineDeployments here, and reaches {{ .Name }} through the
+# {{ .KubeconfigSecret }} Secret Cluster API maintains, which is that cluster's
+# admin kubeconfig: whoever can read this Deployment's pods' files is admin of
+# {{ .Name }}, as whoever can read the Secret already is.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ q .AutoscalerName }}
+  namespace: {{ q .Namespace }}
+  labels:
+    {{ .ClusterLabelKey }}: {{ q .Name }}
+---
+# What the autoscaler may do here. Discovery is limited to this namespace
+# (--node-group-auto-discovery), so a Role is enough. Writes:
+#
+# - the scale subresource of {{ .Name }}'s autoscaled MachineDeployments,
+#   by name (Cluster Autoscaler's SetSize patches it, never the object);
+# - update on Machines, to add or remove the cluster.x-k8s.io/delete-machine
+#   mark when it removes a node. Machine names are generated, so this cannot
+#   be pinned by name: the management cluster's {{ .MachinePolicy }}
+#   admission policy (from `hydra ci render`) admits only that one change, on
+#   {{ .Name }}'s worker Machines, and never on a pool with scaleDown: false.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ q .AutoscalerName }}
+  namespace: {{ q .Namespace }}
+  labels:
+    {{ .ClusterLabelKey }}: {{ q .Name }}
+rules:
+  - apiGroups: ["cluster.x-k8s.io"]
+    resources: ["machinedeployments", "machinedeployments/scale", "machinepools", "machines", "machinesets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["cluster.x-k8s.io"]
+    resources: ["machinedeployments/scale"]
+    resourceNames: [{{ list .ScaledPools }}]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["cluster.x-k8s.io"]
+    resources: ["machines"]
+    verbs: ["update"]
+  # Scale-from-zero sizes a pool at zero from its template's status.capacity.
+  - apiGroups: ["infrastructure.cluster.x-k8s.io"]
+    resources: ["hydramachinetemplates"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ q .AutoscalerName }}
+  namespace: {{ q .Namespace }}
+  labels:
+    {{ .ClusterLabelKey }}: {{ q .Name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ q .AutoscalerName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ q .AutoscalerName }}
+    namespace: {{ q .Namespace }}
+---
+# Leader election runs on {{ .Name }} (Lease kube-system/cluster-autoscaler,
+# through --kubeconfig), so any other Cluster Autoscaler for {{ .Name }}
+# contends for the same Lease: two never act at once, and this one waits
+# while another holds it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ q .AutoscalerName }}
+  namespace: {{ q .Namespace }}
+  labels:
+    {{ .ClusterLabelKey }}: {{ q .Name }}
+    app.kubernetes.io/name: cluster-autoscaler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{ .ClusterLabelKey }}: {{ q .Name }}
+      app.kubernetes.io/name: cluster-autoscaler
+  template:
+    metadata:
+      labels:
+        {{ .ClusterLabelKey }}: {{ q .Name }}
+        app.kubernetes.io/name: cluster-autoscaler
+    spec:
+      serviceAccountName: {{ q .AutoscalerName }}
+      terminationGracePeriodSeconds: 10
+      # 65532 is the image's own user (distroless nonroot). fsGroup makes the
+      # mounted kubeconfig readable to it at mode 0440, and to nobody else.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # A management cluster may be control-plane nodes only.
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          effect: NoSchedule
+      containers:
+        - name: cluster-autoscaler
+          image: {{ q .AutoscalerImage }}
+          command: ["/cluster-autoscaler"]
+          # render.AutoscalerArgs, which hydra-ci-guard pins exactly:
+          # --kubeconfig is the workload cluster, and with the cloud config
+          # authoritative and no --cloud-config the management side is this
+          # pod's own ServiceAccount. Discovery selects {{ .Name }}'s pools
+          # (a filter; the Role is the boundary). A pod with a disk-backed
+          # emptyDir or a hostPath makes its node unremovable.
+          args:
+{{- range .Args }}
+            - {{ q . }}
+{{- end }}
+          # The mount and resources are pinned by hydra-ci-guard (render's
+          # Autoscaler* constants).
+          volumeMounts:
+            - name: workload-kubeconfig
+              mountPath: {{ q .MountPath }}
+              readOnly: true
+          resources:
+            requests:
+              cpu: {{ .CPURequest }}
+              memory: {{ .MemoryRequest }}
+            limits:
+              memory: {{ .MemoryLimit }}
+          ports:
+            - name: metrics
+              containerPort: 8085
+          livenessProbe:
+            httpGet:
+              path: /health-check
+              port: 8085
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+      volumes:
+        - name: workload-kubeconfig
+          secret:
+            secretName: {{ q .KubeconfigSecret }}
+            defaultMode: 0440

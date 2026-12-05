@@ -52,6 +52,17 @@ type fakeCluster struct {
 	// secretInfo overrides what GetSecret reports for a Secret.
 	secretInfo map[string]*SecretInfo
 	labelled   []string
+	// policies counts ApplyMachinePolicy calls; policyErr fails them.
+	policies  int
+	policyErr error
+}
+
+func (f *fakeCluster) ApplyMachinePolicy(context.Context) error {
+	if f.policyErr != nil {
+		return f.policyErr
+	}
+	f.policies++
+	return nil
 }
 
 func (f *fakeCluster) WaitProvidersAvailable(context.Context) error {
@@ -535,5 +546,29 @@ func TestKindLookupFailures(t *testing.T) {
 	}
 	if err := b.Create(context.Background(), cfg(t, cfgYAML), Options{Credentials: testCredentials(t)}); err == nil || len(k.created) != 0 {
 		t.Errorf("Create must stop when it cannot tell whether the cluster exists: %v, created %v", err, k.created)
+	}
+}
+
+// The autoscaler's machine policy goes on with the providers, on a fresh
+// bootstrap cluster and on a pivot target alike; a failure stops there.
+func TestEnsureProvidersAppliesTheMachinePolicy(t *testing.T) {
+	_, c, b, _ := newFakes()
+	if err := b.Create(context.Background(), cfg(t, cfgYAML), Options{Credentials: testCredentials(t)}); err != nil {
+		t.Fatal(err)
+	}
+	if c.policies != 1 {
+		t.Errorf("bootstrap applied the machine policy %d times, want 1", c.policies)
+	}
+	_, target, b2, _ := newFakes()
+	if err := b2.EnsureProviders(context.Background(), target, "cluster pet110"); err != nil {
+		t.Fatal(err)
+	}
+	if target.policies != 1 {
+		t.Errorf("a pivot target got the machine policy %d times, want 1", target.policies)
+	}
+	_, failing, b3, _ := newFakes()
+	failing.policyErr = errors.New("admission webhook down")
+	if err := b3.EnsureProviders(context.Background(), failing, "cluster pet110"); err == nil || !strings.Contains(err.Error(), "admission webhook down") {
+		t.Fatalf("want the policy error, got %v", err)
 	}
 }

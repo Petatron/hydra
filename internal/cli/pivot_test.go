@@ -355,6 +355,7 @@ func (c *pivFakeCluster) ApplySecret(context.Context, string, string, map[string
 	return nil
 }
 func (c *pivFakeCluster) Clusters(context.Context) ([]string, error) { return c.managed, nil }
+func (c *pivFakeCluster) ApplyMachinePolicy(context.Context) error   { return nil }
 
 // pivWithBootstrapper makes newBootstrapper return a Bootstrapper over k and
 // cl, or err when err is set.

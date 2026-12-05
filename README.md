@@ -122,7 +122,8 @@ autoscaled node pools, are in [`examples/`](examples/).
 | `spec.network.nodeInterface` / `vipInterface` | `enp1s0` / derived | Guest NICs for the Node address and the API VIP |
 | `spec.controlPlane` | 3 × 4 vCPU / 8Gi / 40Gi | Replicas must be 1, 3 or 5 |
 | `spec.controlPlane.schedulable` | `true` if no node pools | Removes the control-plane taint |
-| `spec.nodePools[]` | — | `name`, `replicas` or `autoscaling: {min, max}`, size, `labels` (not in the `kubernetes.io` / `k8s.io` namespaces, which the kubelet refuses) |
+| `spec.nodePools[]` | — | `name`, `replicas` or `autoscaling: {min, max, scaleDown}`, size, `labels` (not in the `kubernetes.io` / `k8s.io` namespaces, which the kubelet refuses) |
+| `spec.autoscaler` | `hydra` | `hydra` runs the cluster's Cluster Autoscaler on the management cluster when a pool is autoscaled; `external` runs none, for one managed elsewhere (see below) |
 | `spec.addons[]` | — | Addons, each a Helm chart: declared in full (`name`, `repoURL`, `chart`, `version`, `namespace`, optional `releaseName`, `values`, `protected`), or, deprecated, a catalogue `name` with optional `version` and `params` (see below) |
 
 ## Render it
@@ -133,8 +134,9 @@ hydra cluster render -f hydra.yaml -o out/    # to out/<name>.yaml
 ```
 
 The output contains the HydraCluster, Cluster, KubeadmControlPlane (with kube-vip holding the API
-endpoint), a MachineHealthCheck, a MachineDeployment for each node pool, and a
-**HelmChartProxy that installs Cilium** once the cluster's API is up.
+endpoint), a MachineHealthCheck, a MachineDeployment for each node pool, a
+**HelmChartProxy that installs Cilium** once the cluster's API is up, and, when a pool is
+autoscaled, the cluster's **Cluster Autoscaler** with its ServiceAccount, Role and RoleBinding.
 
 Cilium is configured from [`internal/addons/cilium-values.yaml`](internal/addons/cilium-values.yaml),
 the canonical values for every Hydra cluster. It is a template: the settings every cluster shares
@@ -345,6 +347,60 @@ rather than an in-place edit Cluster API would refuse or apply only to future ma
 review the result, diff it between versions, or commit it to your own GitOps repository. It never
 contains secrets: hypervisor credentials are referenced by Secret name only.
 
+### Cluster Autoscaler: `autoscaler: hydra`
+
+When a pool has `autoscaling: {min, max}`, hydra renders the cluster's Cluster Autoscaler: a
+Deployment `<cluster>-cluster-autoscaler` in the cluster's namespace **on the management
+cluster**, next to the Cluster API objects it scales. It reads the workload cluster through the
+`<cluster>-kubeconfig` Secret Cluster API keeps, and runs the release hydra pins for the cluster's
+Kubernetes minor (`hydra version`); a minor with no pin is refused by `validate` and `upgrade`.
+Its Role reads the cluster's Cluster API objects and may scale **only the autoscaled pools**, by
+name; it is not granted Secrets.
+
+```yaml
+spec:
+  nodePools:
+    - name: system
+      autoscaling: {min: 2, max: 3, scaleDown: false}   # grows, never shrinks
+    - name: md-0
+      autoscaling: {min: 1, max: 10}
+```
+
+- **`scaleDown: false`** keeps a pool from shrinking: its MachineDeployment carries a
+  scale-down utilization threshold of 0 and unneeded and unready times of ten years, so no node
+  there, an empty one included, becomes a candidate; its Machines carry a
+  `hydra.io/scale-down: "false"` label, on which the admission policy below refuses the delete
+  mark. The annotations do the work: Cluster Autoscaler drains a node before it marks it, so the
+  policy alone would leave a drained node in place.
+- **The machine policy.** The autoscaler marks the Machine it removes with an annotation, which
+  needs `update` on Machines, and RBAC cannot narrow that. A ValidatingAdmissionPolicy,
+  `hydra-cluster-autoscaler-machines`, lets an autoscaler ServiceAccount change nothing on a
+  Machine but that one annotation, only on its own cluster's worker Machines, and never on a
+  `scaleDown: false` pool. `hydra bootstrap` and `pivot` install it with the providers;
+  `hydra ci render` includes it; otherwise `hydra cluster render --machine-policy` prints it.
+  `apply` refuses to create an autoscaler where it is missing or out of date.
+- **One autoscaler per cluster.** Leader election uses the Lease `kube-system/cluster-autoscaler`
+  on the workload cluster, so an autoscaler already running (by hand, or from Argo CD) keeps it
+  until it stops; remove the old one after hydra's is running. An old one started with other
+  `--leader-elect-resource-*` flags does not share the Lease, and both would act: stop it first,
+  or set `autoscaler: external`. `autoscaler: hydra` is the default, so check before the first
+  apply of a cluster whose autoscaler runs elsewhere. `pivot` starts the autoscaler on the cluster itself and removes
+  the source's; `delete` removes it before the Cluster.
+- **Upgrades.** `hydra cluster upgrade` leaves the autoscaler on the previous minor's release;
+  applying hydra.yaml with the new `kubernetesVersion` moves it.
+- **Known limitations.** The autoscaler reads the kubeconfig when it starts; when Cluster API
+  rotates that Secret's certificate, restart the Deployment. `scaleDown: false` is fenced at the
+  Machine (the delete mark), not on the MachineDeployment's scale: the autoscaler needs to patch a
+  pool's scale to grow it, and RBAC cannot tell growing from shrinking, so a leaked autoscaler
+  token could still lower a `scaleDown: false` pool's replicas.
+
+### Another Cluster Autoscaler: `autoscaler: external`
+
+`external` renders no autoscaler and no RBAC for one; the pools' MachineDeployments still carry
+the min and max annotations a Cluster Autoscaler with the `clusterapi` provider reads. `upgrade`
+then checks that registry.k8s.io publishes a release for the target minor, and says to move your
+autoscaler to it.
+
 ## Check the host first
 
 ```bash
@@ -501,7 +557,8 @@ hydra ci render --management clusters/mgmt/hydra.yaml \
 
 - the ServiceAccount and its token;
 - the RBAC that `plan` and `apply` need in the clusters' namespaces;
-- the admission policy `hydra-ci-guard`.
+- the admission policy `hydra-ci-guard`;
+- the machine policy that fences each Cluster Autoscaler (see *Cluster Autoscaler* above).
 
 Each piece is derived from the files:
 
@@ -513,6 +570,17 @@ Each piece is derived from the files:
 - **Its address:** the policy refuses any cluster that takes the management cluster's
   `controlPlaneEndpoint`.
 - **Addon proxies:** CI may create, change or delete only a proxy that selects its own cluster.
+- **Cluster Autoscalers:** for each cluster with an autoscaled pool and `autoscaler: hydra`, CI may
+  create, change or delete only `<name>-cluster-autoscaler`'s Deployment, ServiceAccount, Role and
+  RoleBinding, and the policy pins their shape: a pinned image with exactly hydra's arguments, the
+  cluster's own kubeconfig Secret as the only volume at hydra's read-only mount, no environment,
+  hydra's resources, no host access, and a Role that reads
+  Cluster API objects and scales only that cluster's autoscaled pools, by name. CI may list those
+  four kinds in every namespace it deploys to, so `plan` and prune can find an autoscaler
+  hydra.yaml no longer renders. CI may delete an autoscaler while the access it runs with still
+  lists the cluster: a PR that switches a cluster to `external` (or drops its last autoscaled
+  pool) prunes it on merge, if the access file is re-rendered and applied after that. Once it no
+  longer lists the cluster, removing a leftover autoscaler takes an administrator's `apply`.
 
 It contacts nothing, and the same files give the same output. A repository can commit the file and
 check it against a fresh render. `render` refuses:
@@ -523,7 +591,10 @@ check it against a fresh render. `render` refuses:
 - a `-f` file for the management cluster that differs from the `--management` file;
 - a cluster in the management cluster's namespace while the management cluster is left out of
   `-f`, since that would grant write rights beside it without planning it;
-- a management cluster with no endpoint.
+- a management cluster with no endpoint;
+- a cluster that runs hydra's autoscaler while another cluster in its namespace has a name
+  starting `<name>-`, or a name its own starts with plus `-`: their MachineDeployment names could
+  collide (`edge` with pool `gpu-w` and `edge-gpu` with pool `w`), whichever is autoscaled.
 
 ```bash
 hydra ci init --management clusters/mgmt/hydra.yaml \
@@ -696,7 +767,8 @@ change on a running cluster, and `plan` flags it. `upgrade` does it in order ins
 - **It refuses** a downgrade, a jump of more than one minor version, a cluster that is not settled,
   `hydra.yaml` edits beyond the version (apply them with `create` first), a version whose
   kubelet, kubeadm and kubectl pkgs.k8s.io does not carry, and, when a pool is autoscaled, a minor
-  with no Cluster Autoscaler release. Each refusal says what to do. `--skip-remote-checks` skips the two internet checks.
+  with no Cluster Autoscaler release (hydra's pin with `autoscaler: hydra`, registry.k8s.io with
+  `external`). Each refusal says what to do. `--skip-remote-checks` skips the two internet checks.
 - Clusters with `bootstrap: prebaked` images are not supported yet: the image carries one version.
 
 `hydra.yaml` may say the running version or the target while the upgrade runs. Afterwards, set
@@ -711,7 +783,9 @@ hydra cluster pivot  -f hydra.yaml                 # or pivot an existing cluste
 ```
 
 `pivot` moves the cluster's Cluster API objects onto the cluster itself with `clusterctl move`.
-The VMs are untouched; the cluster's own Hydra provider takes them over.
+The VMs are untouched; the cluster's own Hydra provider takes them over. `clusterctl move`
+does not carry the Cluster Autoscaler, so `pivot` applies it on the cluster itself and then
+removes the source's.
 
 - Before moving it checks that the cluster is Available with no rollout, has its namespace to
   itself (no other Cluster, and nothing else `clusterctl move` could carry), is not paused, every machine has recorded its identity, the credentials Secret and
@@ -767,7 +841,8 @@ into its bootstrap kind cluster and deletes it from there:
 
 ## Pinned components
 
-`hydra version` prints them: Kubernetes `v1.35.3` (default), Cilium `1.19.1`, kube-vip `v0.8.9`;
+`hydra version` prints them: Kubernetes `v1.35.3` (default), Cilium `1.19.1`, kube-vip `v0.8.9`,
+Cluster Autoscaler `v1.35.2` (for Kubernetes 1.35);
 and for `bootstrap`, kind node `v1.35.8`, cert-manager `v1.21.1`, Cluster API `v1.14.0`, the Hydra
 provider `v0.2.0` and Cluster API Add-on Provider Helm `v0.6.6`. Addon chart versions are in the
 catalogue (`internal/addons`).

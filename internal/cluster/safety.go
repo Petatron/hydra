@@ -7,10 +7,13 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -29,6 +32,32 @@ var (
 	mdGVK           = schema.GroupVersionKind{Group: capiGroup, Version: capiVersion, Kind: "MachineDeployment"}
 	// hcpGVK is CAAPH's per-addon object (ADR-002).
 	hcpGVK = schema.GroupVersionKind{Group: addonsGroup, Version: "v1alpha1", Kind: render.KindHelmChartProxy}
+
+	// The cluster's Cluster Autoscaler on the management cluster (PET-110),
+	// in the order delete removes them.
+	autoscalerKinds = []schema.GroupVersionKind{
+		{Group: appsGroup, Version: "v1", Kind: kindDeployment},
+		{Group: rbacGroup, Version: "v1", Kind: kindRoleBinding},
+		{Group: rbacGroup, Version: "v1", Kind: kindRole},
+		{Group: "", Version: "v1", Kind: kindServiceAccount},
+	}
+	vapGVK        = schema.GroupVersionKind{Group: admissionGroup, Version: "v1", Kind: "ValidatingAdmissionPolicy"}
+	vapBindingGVK = schema.GroupVersionKind{Group: admissionGroup, Version: "v1", Kind: "ValidatingAdmissionPolicyBinding"}
+)
+
+// The kinds of the cluster's Cluster Autoscaler objects.
+const (
+	appsGroup          = "apps"
+	specKey            = "spec"
+	kindDeployment     = "Deployment"
+	kindRoleBinding    = "RoleBinding"
+	kindRole           = "Role"
+	kindServiceAccount = "ServiceAccount"
+)
+
+const (
+	rbacGroup      = "rbac.authorization.k8s.io"
+	admissionGroup = "admissionregistration.k8s.io"
 )
 
 // addonsGroup holds ClusterResourceSets and CAAPH's HelmChartProxies.
@@ -52,7 +81,7 @@ var (
 		{Group: "", Version: "v1", Kind: kindConfigMap},
 		hcpGVK,
 	}
-	ownedKinds = slices.Concat(withMachines, afterMachines)
+	ownedKinds = slices.Concat(withMachines, afterMachines, autoscalerKinds)
 )
 
 // CheckManagementCluster fails, before anything is written, when the target
@@ -94,6 +123,178 @@ func (m *Manager) CheckAddonProvider(objs []*unstructured.Unstructured) error {
 			strings.Join(why, " and "), hcpGVK.GroupVersion(), hcpGVK.Kind, AddonProviderVersion, strings.Join(undo, " and "), err)
 	}
 	return nil
+}
+
+// CheckAutoscalerPolicy fails, before anything is written, when objs run
+// the cluster's Cluster Autoscaler but the management cluster lacks the
+// admission policy that fences what it may change on Machines. The
+// autoscaler's Role grants update on every Machine in the namespace (Machine
+// names are generated, so they cannot be pinned), and only the policy keeps
+// that to the delete mark on its own cluster's workers (PET-110).
+func (m *Manager) CheckAutoscalerPolicy(ctx context.Context, objs []*unstructured.Unstructured) error {
+	if !slices.ContainsFunc(objs, isAutoscaler) {
+		return nil
+	}
+	fix := "`hydra bootstrap` and `hydra cluster pivot` install it with the providers; on a management cluster built otherwise, apply `hydra ci render`'s output (`hydra ci init` does) or `hydra cluster render --machine-policy`, or use spec.autoscaler: external"
+	for _, gvk := range []schema.GroupVersionKind{vapGVK, vapBindingGVK} {
+		o := &unstructured.Unstructured{}
+		o.SetGroupVersionKind(gvk)
+		err := m.C.Get(ctx, client.ObjectKey{Name: render.MachinePolicyName}, o)
+		switch {
+		case apierrors.IsNotFound(err), meta.IsNoMatchError(err):
+			return fmt.Errorf("hydra runs this cluster's Cluster Autoscaler, but the management cluster has no %s %s, which fences what the autoscaler may change on Machines: %s", gvk.Kind, render.MachinePolicyName, fix)
+		case apierrors.IsForbidden(err):
+			return fmt.Errorf("hydra runs this cluster's Cluster Autoscaler, and checks first that the management cluster has the %s %s, but this identity may not read it: %s (%w)", gvk.Kind, render.MachinePolicyName, fix, err)
+		case err != nil:
+			return fmt.Errorf("reading %s %s: %w", gvk.Kind, render.MachinePolicyName, err)
+		}
+		if gvk == vapGVK {
+			if v := o.GetAnnotations()[render.MachinePolicyVersionKey]; v != render.MachinePolicyVersion {
+				return fmt.Errorf("the management cluster's %s %s is version %q, and this hydra needs %q: %s", gvk.Kind, render.MachinePolicyName, v, render.MachinePolicyVersion, fix)
+			}
+			// The annotation is a claim; the spec is what fences. An edit
+			// that keeps the annotation must not pass.
+			if why := policyDiffers(o); why != "" {
+				return fmt.Errorf("the management cluster's %s %s is not the one this hydra renders (%s): %s", gvk.Kind, render.MachinePolicyName, why, fix)
+			}
+			continue
+		}
+		if why := bindingDiffers(o); why != "" {
+			return fmt.Errorf("the management cluster's %s %s does not enforce the policy (%s): %s", gvk.Kind, render.MachinePolicyName, why, fix)
+		}
+	}
+	return nil
+}
+
+// policyDiffers says how the live machine policy differs from the one
+// render makes, in what decides its effect ("" when it does not): what it
+// checks, whom and what it matches, and that it fails closed. The API
+// server's defaults (a rule's scope, empty selectors, matchPolicy
+// Equivalent, failurePolicy Fail) are allowed.
+func policyDiffers(live *unstructured.Unstructured) string {
+	want, err := renderedPolicy(vapGVK)
+	if err != nil {
+		return err.Error()
+	}
+	if fp, ok, _ := unstructured.NestedString(live.Object, specKey, "failurePolicy"); ok && fp != "Fail" {
+		return "failurePolicy " + fp
+	}
+	for _, f := range [][]string{{specKey, "validations"}, {specKey, "matchConditions"}, {specKey, "variables"}, {specKey, "paramKind"}, {specKey, "auditAnnotations"}} {
+		w, _, _ := unstructured.NestedFieldNoCopy(want.Object, f...)
+		l, _, _ := unstructured.NestedFieldNoCopy(live.Object, f...)
+		if !reflect.DeepEqual(w, l) {
+			return strings.Join(f[1:], ".") + " differ"
+		}
+	}
+	return matchDiffers(live, []string{specKey, "matchConstraints"}, want)
+}
+
+// bindingDiffers says why the live binding does not enforce the machine
+// policy everywhere ("" when it does): another policy, no Deny, a
+// parameter, or matchResources narrowing it.
+func bindingDiffers(live *unstructured.Unstructured) string {
+	policy, _, _ := unstructured.NestedString(live.Object, specKey, "policyName")
+	actions, _, _ := unstructured.NestedStringSlice(live.Object, specKey, "validationActions")
+	switch {
+	case policy != render.MachinePolicyName:
+		return fmt.Sprintf("it binds policy %q", policy)
+	case !slices.Contains(actions, "Deny"):
+		return fmt.Sprintf("its actions are %v, without Deny", actions)
+	}
+	if _, ok, _ := unstructured.NestedFieldNoCopy(live.Object, specKey, "paramRef"); ok {
+		return "it sets paramRef"
+	}
+	want, err := renderedPolicy(vapBindingGVK)
+	if err != nil {
+		return err.Error()
+	}
+	return matchDiffers(live, []string{specKey, "matchResources"}, want)
+}
+
+// matchDiffers compares a match block at path, live against want, allowing
+// only the API server's defaults: empty namespace and object selectors,
+// matchPolicy Equivalent, and scope "*" on each rule.
+func matchDiffers(live *unstructured.Unstructured, path []string, want *unstructured.Unstructured) string {
+	norm := func(o *unstructured.Unstructured) map[string]any {
+		m, _, _ := unstructured.NestedMap(o.Object, path...)
+		if m == nil {
+			m = map[string]any{}
+		}
+		for _, sel := range []string{"namespaceSelector", "objectSelector"} {
+			if v, ok := m[sel].(map[string]any); ok && len(v) == 0 {
+				delete(m, sel)
+			}
+		}
+		if m["matchPolicy"] == "Equivalent" {
+			delete(m, "matchPolicy")
+		}
+		for _, key := range []string{"resourceRules", "excludeResourceRules"} {
+			rules, _ := m[key].([]any)
+			for _, r := range rules {
+				if rule, ok := r.(map[string]any); ok && rule["scope"] == "*" {
+					delete(rule, "scope")
+				}
+			}
+			if len(rules) == 0 {
+				delete(m, key)
+			}
+		}
+		return m
+	}
+	if !reflect.DeepEqual(norm(want), norm(live)) {
+		return strings.Join(path[1:], ".") + " differ"
+	}
+	return ""
+}
+
+// renderedPolicy is the object of kind gvk in render.MachinePolicy().
+func renderedPolicy(gvk schema.GroupVersionKind) (*unstructured.Unstructured, error) {
+	objs, err := Objects(render.MachinePolicy())
+	if err != nil {
+		return nil, fmt.Errorf("parsing the rendered machine policy: %w", err)
+	}
+	for _, o := range objs {
+		if o.GroupVersionKind() == gvk {
+			return o, nil
+		}
+	}
+	return nil, fmt.Errorf("the rendered machine policy has no %s", gvk.Kind)
+}
+
+// IsAutoscalerObject reports whether o is one of cluster's Cluster
+// Autoscaler objects as render makes them: one of the autoscaler's kinds,
+// named <cluster>-cluster-autoscaler.
+func IsAutoscalerObject(o *unstructured.Unstructured, cluster string) bool {
+	return slices.Contains(autoscalerKinds, o.GroupVersionKind()) && o.GetName() == config.AutoscalerName(cluster)
+}
+
+// DeleteAutoscaler deletes the cluster's Cluster Autoscaler objects, the
+// Deployment first: only those labelled for the cluster and named as render
+// names them.
+func (m *Manager) DeleteAutoscaler(ctx context.Context, namespace, name string) error {
+	for _, gvk := range autoscalerKinds {
+		items, err := m.listLabelled(ctx, namespace, name, gvk)
+		if err != nil {
+			return err
+		}
+		for i := range items {
+			o := &items[i]
+			if o.GetName() != config.AutoscalerName(name) || o.GetDeletionTimestamp() != nil {
+				continue
+			}
+			if err := m.deleteExactly(ctx, o); err != nil {
+				return err
+			}
+			m.logf("deleted %s", describe(o))
+		}
+	}
+	return nil
+}
+
+// isAutoscaler reports whether o is a rendered Cluster Autoscaler Deployment.
+func isAutoscaler(o *unstructured.Unstructured) bool {
+	return o.GetKind() == kindDeployment && o.GroupVersionKind().Group == appsGroup &&
+		o.GetName() == config.AutoscalerName(o.GetLabels()[render.ClusterLabelKey])
 }
 
 // AddonProviderVersion is the CAAPH release this CLI renders for; it must
@@ -258,8 +459,8 @@ func (m *Manager) State(ctx context.Context, namespace, name string) (ClusterSta
 	if c := condition(cl, "ControlPlaneInitialized"); c != nil && c["status"] == ConditionTrue {
 		st.ControlPlaneInitialized = true
 	}
-	host, _, _ := unstructured.NestedString(cl.Object, "spec", "controlPlaneEndpoint", "host")
-	port, _, _ := unstructured.NestedInt64(cl.Object, "spec", "controlPlaneEndpoint", "port")
+	host, _, _ := unstructured.NestedString(cl.Object, specKey, "controlPlaneEndpoint", "host")
+	port, _, _ := unstructured.NestedInt64(cl.Object, specKey, "controlPlaneEndpoint", "port")
 	if host != "" {
 		st.Endpoint = net.JoinHostPort(host, strconv.FormatInt(port, 10))
 	}
@@ -476,10 +677,56 @@ func (m *Manager) cniProxyExists(ctx context.Context, namespace, cluster string)
 		return false, fmt.Errorf("listing HelmChartProxies: %w", err)
 	}
 	for i := range list.Items {
-		sel, _, _ := unstructured.NestedStringMap(list.Items[i].Object, "spec", "clusterSelector", "matchLabels")
+		sel, _, _ := unstructured.NestedStringMap(list.Items[i].Object, specKey, "clusterSelector", "matchLabels")
 		if sel[render.CNILabelKey] == cluster {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// WaitAutoscalerAvailable waits, up to timeout, until the cluster's Cluster
+// Autoscaler Deployment has rolled out, as `kubectl rollout status` reads
+// it: its latest spec observed, and every desired pod updated and
+// available. A pod that never pulls its image or keeps crashing is not
+// available, so a caller that removes another autoscaler only after this
+// never leaves the cluster with none.
+func (m *Manager) WaitAutoscalerAvailable(ctx context.Context, namespace, name string, timeout, poll time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	key := client.ObjectKey{Namespace: namespace, Name: config.AutoscalerName(name)}
+	for {
+		d := &appsv1.Deployment{}
+		why := ""
+		if err := m.C.Get(ctx, key, d); err != nil {
+			why = err.Error()
+		} else if why = deploymentNotRolledOut(d); why == "" {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the autoscaler Deployment %s did not become available within %s: %s", key, timeout, why)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(poll):
+		}
+	}
+}
+
+// deploymentNotRolledOut says why d has not rolled out ("" when it has).
+func deploymentNotRolledOut(d *appsv1.Deployment) string {
+	replicas := int32(1)
+	if d.Spec.Replicas != nil {
+		replicas = *d.Spec.Replicas
+	}
+	s := d.Status
+	switch {
+	case s.ObservedGeneration < d.Generation:
+		return "its update is not yet observed"
+	case s.UpdatedReplicas < replicas, s.Replicas > s.UpdatedReplicas:
+		return fmt.Sprintf("%d of %d pods updated, %d old", s.UpdatedReplicas, replicas, s.Replicas-s.UpdatedReplicas)
+	case s.AvailableReplicas < max(replicas, s.UpdatedReplicas):
+		return fmt.Sprintf("%d of %d pods available", s.AvailableReplicas, replicas)
+	}
+	return ""
 }

@@ -1,0 +1,92 @@
+---
+# Fences what a Cluster Autoscaler hydra runs on this management cluster
+# (spec.autoscaler: hydra, PET-110) may change on a Machine. Each autoscaler's
+# Role grants update on every Machine in its cluster's namespace, because
+# Machine names are generated and cannot be pinned; this admits only the one
+# change Cluster Autoscaler makes, adding or removing the
+# cluster.x-k8s.io/delete-machine mark, on its own cluster's worker Machines,
+# and never the mark on a pool with scaleDown: false.
+#
+# Matched by username, so Cluster API's controllers and people, which update
+# Machines constantly, are never evaluated: only a ServiceAccount named
+# <something>-cluster-autoscaler in the Machine's own namespace. failurePolicy
+# Fail: an expression that cannot be evaluated refuses the mark, which leaves
+# the node in place.
+#
+# One policy for every cluster, applied with the providers (`hydra bootstrap`,
+# a pivot's target) or by `hydra ci render`; `hydra cluster apply` refuses to
+# run an autoscaler where it is missing or another version.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Name }}
+  annotations:
+    {{ .VersionKey }}: {{ q .Version }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["cluster.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["machines"]
+  matchConditions:
+    - name: hydra-autoscalers-only
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:' + request.namespace + ':') &&
+        request.userInfo.username.endsWith('{{ .Suffix }}')
+  variables:
+    - name: deleteKey
+      expression: "'cluster.x-k8s.io/delete-machine'"
+    - name: oldAnn
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: newAnn
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldLabels
+      expression: "has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}"
+    - name: newLabels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+  validations:
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':' +
+        oldObject.spec.clusterName + '{{ .Suffix }}'
+      message: a cluster's autoscaler may update only that cluster's Machines
+    - expression: "!('cluster.x-k8s.io/control-plane' in variables.oldLabels)"
+      message: an autoscaler may not update control-plane Machines
+    - expression: "object.spec == oldObject.spec"
+      message: an autoscaler may not change a Machine's spec
+    - expression: "variables.newLabels == variables.oldLabels"
+      message: an autoscaler may not change a Machine's labels
+    - expression: >-
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+        (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : [])
+      message: an autoscaler may not change a Machine's finalizers
+    - expression: >-
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+        (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
+      message: an autoscaler may not change a Machine's ownerReferences
+    - expression: >-
+        variables.newAnn.all(k, k == variables.deleteKey ||
+          (k in variables.oldAnn && variables.oldAnn[k] == variables.newAnn[k])) &&
+        variables.oldAnn.all(k, k == variables.deleteKey || k in variables.newAnn)
+      message: an autoscaler may only add or remove the cluster.x-k8s.io/delete-machine annotation
+    # Adding the mark to a scaleDown: false pool's Machine, or changing it, is
+    # refused; removing it stays allowed, because Cluster Autoscaler unmarks a
+    # Machine when a scale-down fails part way. This stops the pool losing a
+    # node, not a drain: Cluster Autoscaler evicts before it marks.
+    - expression: >-
+        !(('{{ .ScaleDownKey }}' in variables.oldLabels && variables.oldLabels['{{ .ScaleDownKey }}'] == 'false') &&
+          variables.deleteKey in variables.newAnn &&
+          (!(variables.deleteKey in variables.oldAnn) ||
+           variables.newAnn[variables.deleteKey] != variables.oldAnn[variables.deleteKey]))
+      message: an autoscaler may not mark a Machine of a pool with scaleDown false for deletion
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Name }}
+  annotations:
+    {{ .VersionKey }}: {{ q .Version }}
+spec:
+  policyName: {{ .Name }}
+  validationActions: ["Deny"]

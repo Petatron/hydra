@@ -19,6 +19,12 @@ const (
 	CNIExternal = "external"
 )
 
+// Cluster Autoscaler modes. See ClusterSpec.Autoscaler.
+const (
+	AutoscalerHydra    = "hydra"
+	AutoscalerExternal = "external"
+)
+
 // Node bootstrap modes. See ImageSpec.Bootstrap.
 const (
 	BootstrapPackages = "packages"
@@ -61,6 +67,18 @@ type ClusterSpec struct {
 	Network      NetworkSpec      `json:"network"`
 	ControlPlane ControlPlaneSpec `json:"controlPlane"`
 	NodePools    []NodePoolSpec   `json:"nodePools,omitempty"`
+
+	// Autoscaler is who runs Cluster Autoscaler for the autoscaled pools:
+	//   hydra     hydra renders one on the management cluster, in the
+	//             cluster's namespace, at the release it pins for
+	//             KubernetesVersion's minor (the default; PET-110). It reads
+	//             Cluster API objects there and reaches the cluster through
+	//             the <cluster>-kubeconfig Secret Cluster API maintains.
+	//   external  hydra runs none. The pools still carry their bounds, and
+	//             something else must run Cluster Autoscaler for them, or
+	//             they stay at their minimum.
+	// It changes nothing for a cluster without autoscaled pools.
+	Autoscaler string `json:"autoscaler,omitempty"`
 
 	// Addons are the cluster's user addons, each installed by Cluster API
 	// Add-on Provider Helm (ADR-002, amended by PET-108). An entry either
@@ -271,4 +289,34 @@ type NodePoolSpec struct {
 type AutoscalingSpec struct {
 	Min int32 `json:"min"`
 	Max int32 `json:"max"`
+	// ScaleDown: false keeps Cluster Autoscaler from removing the pool's
+	// nodes; it still adds them, up to Max. Default true. render sets the
+	// pool's scale-down utilization threshold to "0" and its unneeded and
+	// unready times to ten years, so no node there, an empty one included,
+	// becomes a candidate; and labels its Machines hydra.io/scale-down:
+	// "false", on which the management cluster's admission policy refuses the
+	// autoscaler's delete mark. The annotations are what stop a drain:
+	// Cluster Autoscaler evicts before it marks, so the policy alone would
+	// leave a drained node in place.
+	ScaleDown *bool `json:"scaleDown,omitempty"`
+}
+
+// ScalesDown reports whether Cluster Autoscaler may remove the pool's nodes.
+func (a *AutoscalingSpec) ScalesDown() bool { return a.ScaleDown == nil || *a.ScaleDown }
+
+// AutoscaledPools are the pools Cluster Autoscaler sizes.
+func (s *ClusterSpec) AutoscaledPools() []NodePoolSpec {
+	var out []NodePoolSpec
+	for _, p := range s.NodePools {
+		if p.Autoscaling != nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// RunsAutoscaler reports whether hydra runs the cluster's Cluster
+// Autoscaler: autoscaler hydra and at least one autoscaled pool.
+func (s *ClusterSpec) RunsAutoscaler() bool {
+	return s.Autoscaler == AutoscalerHydra && len(s.AutoscaledPools()) > 0
 }

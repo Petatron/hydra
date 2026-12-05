@@ -30,6 +30,7 @@ import (
 
 	"github.com/Petatron/hydra/internal/cluster"
 	"github.com/Petatron/hydra/internal/config"
+	"github.com/Petatron/hydra/internal/render"
 )
 
 const testKubeconfig = `apiVersion: v1
@@ -481,7 +482,7 @@ func TestCluRunCreateChecksHypervisorCredentials(t *testing.T) {
 		}}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var objsIn []client.Object
+			objsIn := machinePolicyObjects()
 			if tc.secret != nil {
 				objsIn = append(objsIn, tc.secret)
 			}
@@ -1535,4 +1536,18 @@ func TestCluRunCreateUnrecordedCNIChange(t *testing.T) {
 			}
 		})
 	}
+}
+
+// machinePolicyObjects are the management cluster's autoscaler Machine
+// policy and binding, which apply requires before it runs an autoscaler.
+func machinePolicyObjects() []client.Object {
+	objs, err := cluster.Objects(render.MachinePolicy())
+	if err != nil {
+		panic(err)
+	}
+	out := make([]client.Object, 0, len(objs))
+	for _, o := range objs {
+		out = append(out, o)
+	}
+	return out
 }

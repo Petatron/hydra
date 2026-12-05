@@ -19,6 +19,14 @@
 #   Clusters, control planes, MachineDeployments or health checks.
 # - The clusters' Namespaces themselves, get and patch: apply server-side
 #   applies a cluster's namespace before its objects.
+# - The Cluster Autoscaler hydra runs for a cluster (spec.autoscaler: hydra,
+#   PET-110): its ServiceAccount, Role, RoleBinding and Deployment, all named
+#   <cluster>-cluster-autoscaler. Kubernetes cannot pin create by name, so CI
+#   may create any of those kinds in the clusters' namespaces, and the policy
+#   refuses every one but these, in exactly the shape hydra renders: the
+#   official image, its own ServiceAccount, and no Secret but the cluster's
+#   kubeconfig, which CI may read anyway. escalate and bind are granted on
+#   those Roles only, as the autoscaler's Role holds rights CI does not.
 # - Secrets: get, by name only. Each cluster's kubeconfig (apply's wait) and
 #   hypervisor credentials, when it names a hypervisor (apply's check, a full
 #   Get: this hands CI the hypervisor's client key). Never the management
@@ -54,6 +62,19 @@ spec:
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["*/*"]  # every resource and subresource, should RBAC ever grant one
+      # The kinds of a cluster's autoscaler, which CI may create by any name.
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["serviceaccounts", "serviceaccounts/*"]
+      - apiGroups: ["apps"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["deployments", "deployments/*"]
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["roles", "rolebindings"]
   matchConditions:
     - name: hydra-ci-only
       expression: "request.userInfo.username == 'system:serviceaccount:hydra-ci-access:hydra-ci'"
@@ -66,6 +87,24 @@ spec:
     # (spec.network.controlPlaneEndpoint).
     - name: protectedEndpoint
       expression: "'192.168.15.11'"
+    # The clusters, as namespace/name, whose autoscaler CI may write.
+    - name: autoscaled
+      expression: "['demo/demo']"
+    # For each of those, the MachineDeployments its autoscaler may scale:
+    # its autoscaled pools.
+    - name: scalable
+      expression: "{'demo/demo': ['demo-system', 'demo-compute']}"
+    - name: autoscalerKind
+      expression: >-
+        request.kind.group in ['', 'apps', 'rbac.authorization.k8s.io'] &&
+        request.kind.kind in ['ServiceAccount', 'Deployment', 'Role', 'RoleBinding']
+    # The cluster the object written is labelled for ('' when none).
+    - name: cl
+      expression: >-
+        object != null && has(object.metadata.labels) && 'hydra.io/cluster' in object.metadata.labels ?
+        object.metadata.labels['hydra.io/cluster'] : ''
+    - name: pod
+      expression: "request.kind.kind == 'Deployment' && object != null && has(object.spec.template.spec) ? object.spec.template.spec : null"
     # Objects are the management cluster's by hydra's label, Cluster API's
     # label, spec.clusterName, or their name (pre-hydra leftovers carry no
     # label). `object` is null on DELETE, so the old object is checked too.
@@ -97,7 +136,7 @@ spec:
     # re-pointing it, uninstalls its chart from the clusters it selected, so
     # CI may delete or change only a proxy of that shape.
     - expression: >-
-        [object, oldObject].all(o, o == null || o.kind != 'HelmChartProxy' || (
+        request.kind.kind != 'HelmChartProxy' || [object, oldObject].all(o, o == null || (
           has(o.metadata.labels) && 'hydra.io/cluster' in o.metadata.labels &&
           o.metadata.labels['hydra.io/cluster'] != '' &&
           has(o.spec.clusterSelector) && has(o.spec.clusterSelector.matchLabels) &&
@@ -107,6 +146,115 @@ spec:
             (k == 'cni.hydra.io/cilium' || k == 'hydra.io/cluster') &&
             o.spec.clusterSelector.matchLabels[k] == o.metadata.labels['hydra.io/cluster'])))
       message: hydra CI may create, change or delete an addon proxy only for its own cluster (one matchLabels entry, cni.hydra.io/cilium or hydra.io/cluster, equal to its hydra.io/cluster label)
+    # A ServiceAccount, Deployment, Role or RoleBinding is a cluster's
+    # autoscaler, before and after the write: named <cluster>-cluster-autoscaler,
+    # labelled for that cluster, and the cluster one hydra runs the autoscaler
+    # for. Checked on the old object too, so CI deletes or rewrites no other.
+    - expression: >-
+        !variables.autoscalerKind || [object, oldObject].all(o, o == null || (
+          has(o.metadata.labels) && 'hydra.io/cluster' in o.metadata.labels &&
+          (request.namespace + '/' + o.metadata.labels['hydra.io/cluster']) in variables.autoscaled &&
+          o.metadata.name == o.metadata.labels['hydra.io/cluster'] + '-cluster-autoscaler'))
+      message: hydra CI may create, change or delete a ServiceAccount, Deployment, Role or RoleBinding only as the Cluster Autoscaler hydra runs for a cluster it deploys (<cluster>-cluster-autoscaler, labelled hydra.io/cluster=<cluster>)
+    # The Deployment runs a release hydra pins as its own ServiceAccount, with
+    # one volume, the cluster's kubeconfig Secret, and nothing that reaches
+    # past the pod: no other container, no Secret in its environment, no host
+    # namespace, port or privilege, no probe or hook aimed elsewhere. Nor
+    # anything that steers scheduling: a priority class, node, node selector,
+    # affinity or toleration beyond the control plane's would let it evict
+    # or crowd out the management cluster's controllers.
+    - expression: >-
+        variables.pod == null || (
+          (!has(object.spec.replicas) || object.spec.replicas <= 1) &&
+          (!has(object.spec.strategy) || !has(object.spec.strategy.rollingUpdate) ||
+           !has(object.spec.strategy.rollingUpdate.maxSurge) ||
+           string(object.spec.strategy.rollingUpdate.maxSurge) in ['0', '1', '0%', '25%', '100%']) &&
+          !has(variables.pod.priorityClassName) && !has(variables.pod.priority) &&
+          !has(variables.pod.preemptionPolicy) &&
+          !has(variables.pod.nodeName) && !has(variables.pod.runtimeClassName) &&
+          (!has(variables.pod.nodeSelector) || size(variables.pod.nodeSelector) == 0) &&
+          !has(variables.pod.affinity) && !has(variables.pod.overhead) &&
+          (!has(variables.pod.resourceClaims) || size(variables.pod.resourceClaims) == 0) &&
+          !(has(variables.pod.shareProcessNamespace) && variables.pod.shareProcessNamespace) &&
+          (!has(variables.pod.tolerations) || variables.pod.tolerations.all(t,
+            has(t.key) && t.key == 'node-role.kubernetes.io/control-plane' &&
+            has(t.effect) && t.effect == 'NoSchedule' && (!has(t.value) || t.value == ''))) &&
+          has(variables.pod.securityContext) &&
+          has(variables.pod.securityContext.runAsNonRoot) && variables.pod.securityContext.runAsNonRoot &&
+          !(has(variables.pod.securityContext.runAsUser) && variables.pod.securityContext.runAsUser == 0) &&
+          !(has(variables.pod.securityContext.seccompProfile) && variables.pod.securityContext.seccompProfile.type == 'Unconfined') &&
+          (!has(variables.pod.securityContext.sysctls) || size(variables.pod.securityContext.sysctls) == 0) &&
+          has(variables.pod.serviceAccountName) && variables.pod.serviceAccountName == object.metadata.name &&
+          (!has(variables.pod.serviceAccount) || variables.pod.serviceAccount == object.metadata.name) &&
+          (!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0) &&
+          (!has(variables.pod.ephemeralContainers) || size(variables.pod.ephemeralContainers) == 0) &&
+          !(has(variables.pod.hostNetwork) && variables.pod.hostNetwork) &&
+          !(has(variables.pod.hostPID) && variables.pod.hostPID) &&
+          !(has(variables.pod.hostIPC) && variables.pod.hostIPC) &&
+          has(variables.pod.volumes) && size(variables.pod.volumes) == 1 &&
+          has(variables.pod.volumes[0].secret) && has(variables.pod.volumes[0].secret.secretName) &&
+          variables.pod.volumes[0].secret.secretName == variables.cl + '-kubeconfig' &&
+          size(variables.pod.containers) == 1 &&
+          variables.pod.containers.all(c,
+            c.image in ['registry.k8s.io/autoscaling/cluster-autoscaler:v1.35.2'] &&
+            !has(c.lifecycle) && !has(c.readinessProbe) && !has(c.startupProbe) &&
+            (!has(c.livenessProbe) || (has(c.livenessProbe.httpGet) && !has(c.livenessProbe.httpGet.host))) &&
+            has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
+            c.volumeMounts[0].name == variables.pod.volumes[0].name &&
+            c.volumeMounts[0].mountPath == '/etc/kubernetes/workload' &&
+            has(c.volumeMounts[0].readOnly) && c.volumeMounts[0].readOnly &&
+            !has(c.volumeMounts[0].subPath) && !has(c.volumeMounts[0].subPathExpr) &&
+            (!has(c.volumeMounts[0].mountPropagation) || c.volumeMounts[0].mountPropagation == 'None') &&
+            has(c.resources) && has(c.resources.requests) && has(c.resources.limits) &&
+            size(c.resources.requests) == 2 && size(c.resources.limits) == 1 &&
+            'cpu' in c.resources.requests && string(c.resources.requests['cpu']) == '100m' &&
+            'memory' in c.resources.requests && string(c.resources.requests['memory']) == '300Mi' &&
+            'memory' in c.resources.limits && string(c.resources.limits['memory']) == '500Mi' &&
+            (!has(c.resources.claims) || size(c.resources.claims) == 0) &&
+            (!has(c.command) || c.command == ['/cluster-autoscaler']) &&
+            has(c.args) && c.args == ['--cloud-provider=clusterapi', '--kubeconfig=/etc/kubernetes/workload/value', '--clusterapi-cloud-config-authoritative', '--node-group-auto-discovery=clusterapi:namespace=' + request.namespace + ',clusterName=' + variables.cl + '', '--skip-nodes-with-local-storage=true', '--v=4'] &&
+            (!has(c.envFrom) || size(c.envFrom) == 0) &&
+            (!has(c.env) || size(c.env) == 0) &&
+            (!has(c.volumeDevices) || size(c.volumeDevices) == 0) &&
+            (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) &&
+            has(c.securityContext) &&
+            has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+            !(has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 0) &&
+            (!has(c.securityContext.runAsNonRoot) || c.securityContext.runAsNonRoot) &&
+            !(has(c.securityContext.procMount) && c.securityContext.procMount != 'Default') &&
+            !(has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'Unconfined') && (
+              !(has(c.securityContext.privileged) && c.securityContext.privileged) &&
+              (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) ||
+               size(c.securityContext.capabilities.add) == 0))))
+      message: hydra CI may run only the Cluster Autoscaler as hydra renders it (a release hydra pins with hydra's arguments, its own ServiceAccount, one container, its cluster's kubeconfig Secret as the only volume at hydra's read-only mount, no environment, hydra's resources, non-root, and no priority class, node or placement beyond the control plane)
+    # The Role holds what hydra renders and no more: reads of Cluster API
+    # machine objects and Hydra machine templates, the scale of the
+    # cluster's own MachineDeployments by name, and update on Machines,
+    # which the hydra-cluster-autoscaler-machines policy below fences.
+    - expression: >-
+        request.kind.kind != 'Role' || object == null || (
+          has(object.rules) && object.rules.all(r,
+            !has(r.nonResourceURLs) && has(r.apiGroups) && has(r.resources) && has(r.verbs) && (
+              (r.apiGroups == ['cluster.x-k8s.io'] &&
+               r.resources.all(x, x in ['machinedeployments', 'machinedeployments/scale', 'machinepools', 'machines', 'machinesets']) &&
+               r.verbs.all(v, v in ['get', 'list', 'watch'])) ||
+              (r.apiGroups == ['cluster.x-k8s.io'] && r.resources == ['machinedeployments/scale'] &&
+               r.verbs.all(v, v in ['get', 'patch', 'update']) &&
+               has(r.resourceNames) && size(r.resourceNames) > 0 &&
+               (request.namespace + '/' + variables.cl) in variables.scalable &&
+               r.resourceNames.all(n, n in variables.scalable[request.namespace + '/' + variables.cl])) ||
+              (r.apiGroups == ['cluster.x-k8s.io'] && r.resources == ['machines'] && r.verbs == ['update']) ||
+              (r.apiGroups == ['infrastructure.cluster.x-k8s.io'] && r.resources == ['hydramachinetemplates'] &&
+               r.verbs.all(v, v in ['get', 'list', 'watch'])))))
+      message: hydra CI may give a Cluster Autoscaler Role only the rules hydra renders (scale only of its own cluster's autoscaled pools)
+    - expression: >-
+        request.kind.kind != 'RoleBinding' || object == null || (
+          object.roleRef.apiGroup == 'rbac.authorization.k8s.io' && object.roleRef.kind == 'Role' &&
+          object.roleRef.name == object.metadata.name &&
+          has(object.subjects) && size(object.subjects) == 1 &&
+          object.subjects[0].kind == 'ServiceAccount' && object.subjects[0].name == object.metadata.name &&
+          has(object.subjects[0].namespace) && object.subjects[0].namespace == request.namespace)
+      message: hydra CI may bind a Cluster Autoscaler Role only to that autoscaler's own ServiceAccount
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -115,6 +263,99 @@ metadata:
 spec:
   policyName: hydra-ci-guard
   validationActions: ["Deny"]
+---
+# Fences what a Cluster Autoscaler hydra runs on this management cluster
+# (spec.autoscaler: hydra, PET-110) may change on a Machine. Each autoscaler's
+# Role grants update on every Machine in its cluster's namespace, because
+# Machine names are generated and cannot be pinned; this admits only the one
+# change Cluster Autoscaler makes, adding or removing the
+# cluster.x-k8s.io/delete-machine mark, on its own cluster's worker Machines,
+# and never the mark on a pool with scaleDown: false.
+#
+# Matched by username, so Cluster API's controllers and people, which update
+# Machines constantly, are never evaluated: only a ServiceAccount named
+# <something>-cluster-autoscaler in the Machine's own namespace. failurePolicy
+# Fail: an expression that cannot be evaluated refuses the mark, which leaves
+# the node in place.
+#
+# One policy for every cluster, applied with the providers (`hydra bootstrap`,
+# a pivot's target) or by `hydra ci render`; `hydra cluster apply` refuses to
+# run an autoscaler where it is missing or another version.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hydra-cluster-autoscaler-machines
+  annotations:
+    hydra.io/policy-version: "1"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["cluster.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["machines"]
+  matchConditions:
+    - name: hydra-autoscalers-only
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:' + request.namespace + ':') &&
+        request.userInfo.username.endsWith('-cluster-autoscaler')
+  variables:
+    - name: deleteKey
+      expression: "'cluster.x-k8s.io/delete-machine'"
+    - name: oldAnn
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: newAnn
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldLabels
+      expression: "has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}"
+    - name: newLabels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+  validations:
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':' +
+        oldObject.spec.clusterName + '-cluster-autoscaler'
+      message: a cluster's autoscaler may update only that cluster's Machines
+    - expression: "!('cluster.x-k8s.io/control-plane' in variables.oldLabels)"
+      message: an autoscaler may not update control-plane Machines
+    - expression: "object.spec == oldObject.spec"
+      message: an autoscaler may not change a Machine's spec
+    - expression: "variables.newLabels == variables.oldLabels"
+      message: an autoscaler may not change a Machine's labels
+    - expression: >-
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+        (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : [])
+      message: an autoscaler may not change a Machine's finalizers
+    - expression: >-
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+        (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
+      message: an autoscaler may not change a Machine's ownerReferences
+    - expression: >-
+        variables.newAnn.all(k, k == variables.deleteKey ||
+          (k in variables.oldAnn && variables.oldAnn[k] == variables.newAnn[k])) &&
+        variables.oldAnn.all(k, k == variables.deleteKey || k in variables.newAnn)
+      message: an autoscaler may only add or remove the cluster.x-k8s.io/delete-machine annotation
+    # Adding the mark to a scaleDown: false pool's Machine, or changing it, is
+    # refused; removing it stays allowed, because Cluster Autoscaler unmarks a
+    # Machine when a scale-down fails part way. This stops the pool losing a
+    # node, not a drain: Cluster Autoscaler evicts before it marks.
+    - expression: >-
+        !(('hydra.io/scale-down' in variables.oldLabels && variables.oldLabels['hydra.io/scale-down'] == 'false') &&
+          variables.deleteKey in variables.newAnn &&
+          (!(variables.deleteKey in variables.oldAnn) ||
+           variables.newAnn[variables.deleteKey] != variables.oldAnn[variables.deleteKey]))
+      message: an autoscaler may not mark a Machine of a pool with scaleDown false for deletion
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hydra-cluster-autoscaler-machines
+  annotations:
+    hydra.io/policy-version: "1"
+spec:
+  policyName: hydra-cluster-autoscaler-machines
+  validationActions: ["Deny"]
+
 ---
 apiVersion: v1
 kind: Namespace
@@ -191,6 +432,11 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list"]
+  # plan and prune list a cluster's autoscaler objects by label in every
+  # namespace, to find one hydra.yaml no longer renders.
+  - apiGroups: ["", "apps", "rbac.authorization.k8s.io"]
+    resources: ["serviceaccounts", "deployments", "roles", "rolebindings"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -245,6 +491,42 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list"]
+  # plan and prune list a cluster's autoscaler objects by label in every
+  # namespace, to find one hydra.yaml no longer renders.
+  - apiGroups: ["", "apps", "rbac.authorization.k8s.io"]
+    resources: ["serviceaccounts", "deployments", "roles", "rolebindings"]
+    verbs: ["list"]
+  # The Cluster Autoscaler hydra runs for each cluster here. create cannot be
+  # pinned by name; the policy pins it.
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    resourceNames: ["demo-cluster-autoscaler"]
+    verbs: ["get", "patch", "update", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["demo-cluster-autoscaler"]
+    verbs: ["get", "patch", "update", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["create"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    resourceNames: ["demo-cluster-autoscaler"]
+    verbs: ["get", "patch", "update", "delete"]
+  # The autoscaler's Role holds rights CI does not (watch, Machine update,
+  # MachineDeployment scale): writing it needs escalate, and binding it bind,
+  # on these Roles only. Server-side apply names the Role in the request, so
+  # escalate pinned by name covers its creation too.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles"]
+    resourceNames: ["demo-cluster-autoscaler"]
+    verbs: ["escalate", "bind"]
   - apiGroups: [""]
     resources: ["secrets"]
     resourceNames: ["demo-kubeconfig", "demo-libvirt-pki"]
@@ -273,6 +555,12 @@ rules:
     resources: ["namespaces"]
     resourceNames: ["default", "demo"]
     verbs: ["get", "patch"]
+  # apply checks the autoscaler Machine policy is in place before it runs
+  # an autoscaler.
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
+    resourceNames: ["hydra-cluster-autoscaler-machines"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
