@@ -459,6 +459,11 @@ metadata:
     # Lets Cluster Autoscaler match pods to this pool while it is at zero.
     capacity.cluster-autoscaler.kubernetes.io/labels: {{ q .NodeLabels }}
 {{- end }}
+{{- if not .Spec.Autoscaling.ScalesDown }}
+    # scaleDown: false. No node here ever counts as underutilized, so Cluster
+    # Autoscaler never picks one to remove.
+    cluster.x-k8s.io/autoscaling-options-scaledownutilizationthreshold: "0"
+{{- end }}
 {{- end }}
 spec:
   clusterName: {{ q $.Name }}
@@ -477,6 +482,12 @@ spec:
       labels:
         cluster.x-k8s.io/cluster-name: {{ q $.Name }}
         cluster.x-k8s.io/deployment-name: {{ q .ObjName }}
+{{- if and .Spec.Autoscaling (not .Spec.Autoscaling.ScalesDown) }}
+        # On each Machine (Cluster API copies it in place, no rollout): the
+        # management cluster's admission policy refuses the autoscaler's
+        # delete mark on it.
+        {{ $.ScaleDownLabelKey }}: "false"
+{{- end }}
     spec:
       clusterName: {{ q $.Name }}
       version: {{ q $.Spec.KubernetesVersion }}

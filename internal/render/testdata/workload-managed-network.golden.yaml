@@ -457,9 +457,19 @@ metadata:
   namespace: "demo"
   labels:
     hydra.io/cluster: "demo"
+  annotations:
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size: "2"
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-max-size: "3"
+    # Lets Cluster Autoscaler match pods to this pool while it is at zero.
+    capacity.cluster-autoscaler.kubernetes.io/labels: "hydra.io/pool=system"
+    # scaleDown: false. No node here ever counts as underutilized, so Cluster
+    # Autoscaler never picks one to remove.
+    cluster.x-k8s.io/autoscaling-options-scaledownutilizationthreshold: "0"
 spec:
   clusterName: "demo"
-  replicas: 2
+  # No replicas: Cluster Autoscaler owns the count, and Cluster API starts the
+  # pool at the min-size annotation. A rendered count would be reset on every
+  # re-apply.
   selector:
     matchLabels:
       cluster.x-k8s.io/deployment-name: "demo-system"
@@ -468,6 +478,10 @@ spec:
       labels:
         cluster.x-k8s.io/cluster-name: "demo"
         cluster.x-k8s.io/deployment-name: "demo-system"
+        # On each Machine (Cluster API copies it in place, no rollout): the
+        # management cluster's admission policy refuses the autoscaler's
+        # delete mark on it.
+        hydra.io/scale-down: "false"
     spec:
       clusterName: "demo"
       version: "v1.35.3"
@@ -586,6 +600,157 @@ spec:
         apiGroup: infrastructure.cluster.x-k8s.io
         kind: HydraMachineTemplate
         name: "demo-compute-01bb0100"
+---
+# Cluster Autoscaler for demo, run by hydra on the management cluster
+# in the cluster's namespace (spec.autoscaler: hydra). It reads and scales
+# demo's MachineDeployments here, and reaches demo through the
+# demo-kubeconfig Secret Cluster API maintains, which is that cluster's
+# admin kubeconfig: whoever can read this Deployment's pods' files is admin of
+# demo, as whoever can read the Secret already is.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: "demo-cluster-autoscaler"
+  namespace: "demo"
+  labels:
+    hydra.io/cluster: "demo"
+---
+# What the autoscaler may do here. Discovery is limited to this namespace
+# (--node-group-auto-discovery), so a Role is enough. Writes:
+#
+# - the scale subresource of demo's autoscaled MachineDeployments,
+#   by name (Cluster Autoscaler's SetSize patches it, never the object);
+# - update on Machines, to add or remove the cluster.x-k8s.io/delete-machine
+#   mark when it removes a node. Machine names are generated, so this cannot
+#   be pinned by name: the management cluster's hydra-cluster-autoscaler-machines
+#   admission policy (from `hydra ci render`) admits only that one change, on
+#   demo's worker Machines, and never on a pool with scaleDown: false.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: "demo-cluster-autoscaler"
+  namespace: "demo"
+  labels:
+    hydra.io/cluster: "demo"
+rules:
+  - apiGroups: ["cluster.x-k8s.io"]
+    resources: ["machinedeployments", "machinedeployments/scale", "machinepools", "machines", "machinesets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["cluster.x-k8s.io"]
+    resources: ["machinedeployments/scale"]
+    resourceNames: ["demo-system", "demo-compute"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["cluster.x-k8s.io"]
+    resources: ["machines"]
+    verbs: ["update"]
+  # Scale-from-zero sizes a pool at zero from its template's status.capacity.
+  - apiGroups: ["infrastructure.cluster.x-k8s.io"]
+    resources: ["hydramachinetemplates"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: "demo-cluster-autoscaler"
+  namespace: "demo"
+  labels:
+    hydra.io/cluster: "demo"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: "demo-cluster-autoscaler"
+subjects:
+  - kind: ServiceAccount
+    name: "demo-cluster-autoscaler"
+    namespace: "demo"
+---
+# Leader election runs on demo (Lease kube-system/cluster-autoscaler,
+# through --kubeconfig), so any other Cluster Autoscaler for demo
+# contends for the same Lease: two never act at once, and this one waits
+# while another holds it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: "demo-cluster-autoscaler"
+  namespace: "demo"
+  labels:
+    hydra.io/cluster: "demo"
+    app.kubernetes.io/name: cluster-autoscaler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      hydra.io/cluster: "demo"
+      app.kubernetes.io/name: cluster-autoscaler
+  template:
+    metadata:
+      labels:
+        hydra.io/cluster: "demo"
+        app.kubernetes.io/name: cluster-autoscaler
+    spec:
+      serviceAccountName: "demo-cluster-autoscaler"
+      terminationGracePeriodSeconds: 10
+      # 65532 is the image's own user (distroless nonroot). fsGroup makes the
+      # mounted kubeconfig readable to it at mode 0440, and to nobody else.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # A management cluster may be control-plane nodes only.
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          effect: NoSchedule
+      containers:
+        - name: cluster-autoscaler
+          image: "registry.k8s.io/autoscaling/cluster-autoscaler:v1.35.2"
+          command: ["/cluster-autoscaler"]
+          args:
+            - --cloud-provider=clusterapi
+            # The workload cluster. With the cloud config authoritative and
+            # no --cloud-config, the management side is this pod's own
+            # ServiceAccount (in-cluster).
+            - --kubeconfig=/etc/kubernetes/workload/value
+            - --clusterapi-cloud-config-authoritative
+            # Selects demo's pools; the namespace also scopes what the
+            # autoscaler watches here. A filter, not a boundary: the Role
+            # above is the boundary.
+            - --node-group-auto-discovery=clusterapi:namespace=demo,clusterName=demo
+            # A pod with a disk-backed emptyDir or a hostPath keeps its node
+            # makes its node unremovable (the default, pinned).
+            - --skip-nodes-with-local-storage=true
+            - --v=4
+          volumeMounts:
+            - name: workload-kubeconfig
+              mountPath: /etc/kubernetes/workload
+              readOnly: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 300Mi
+            limits:
+              memory: 500Mi
+          ports:
+            - name: metrics
+              containerPort: 8085
+          livenessProbe:
+            httpGet:
+              path: /health-check
+              port: 8085
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+      volumes:
+        - name: workload-kubeconfig
+          secret:
+            secretName: "demo-kubeconfig"
+            defaultMode: 0440
 ---
 # The CNI: Cilium 1.19.1, installed and kept in step by Cluster API Add-on Provider Helm.
 # Never removable: removing it uninstalls Cilium from the running cluster.

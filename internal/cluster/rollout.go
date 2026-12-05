@@ -174,7 +174,7 @@ func (m *Manager) cniRollout(ctx context.Context, namespace, name, version strin
 	for _, o := range []struct {
 		kind, name string
 		obj        client.Object
-	}{{"DaemonSet", ciliumDaemonSet, ds}, {"Deployment", ciliumOperator, op}} {
+	}{{"DaemonSet", ciliumDaemonSet, ds}, {kindDeployment, ciliumOperator, op}} {
 		err := c.Get(ctx, client.ObjectKey{Namespace: ciliumNamespace, Name: o.name}, o.obj)
 		switch {
 		case apierrors.IsNotFound(err):

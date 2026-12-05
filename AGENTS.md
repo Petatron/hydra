@@ -35,6 +35,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 | `CNI ready` waits for Cilium's agents and operator to roll out (read through the workload kubeconfig) | PET-103 | implemented, CAPD e2e (hardware proof pending) |
 | `hydra ci render` / `ci init` (a CI deploy's management-cluster access, rendered from the clusters' hydra.yaml) | PET-104 | implemented; live on the reference management cluster |
 | `spec.controlPlane.authentication` (OIDC issuers for the API server), `ci render --user`, `ci token` | PET-106 | implemented; kind OIDC e2e in GitHub Actions (live rollout pending) |
+| `spec.autoscaler: hydra` (the cluster's Cluster Autoscaler on the management cluster, fenced by a machine policy and `hydra-ci-guard`), `scaleDown: false` pools, `cluster render --machine-policy` | PET-110 | implemented, CAPD e2e (hardware proof pending) |
 
 ## Layout
 
@@ -52,6 +53,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 | `internal/pivot/` | moving a cluster's management onto itself and back for teardown: locate, preflight, `clusterctl move`, verify, split evidence; a teardown record in kind (never moves back or unpauses on its own after a pivot) |
 | `internal/addons/cilium-values.yaml` | the **canonical Cilium values** for every Hydra cluster (PET-94), embedded and rendered into each `cni: hydra` cluster's Cilium HelmChartProxy (PET-100); Argo CD or a Helm release must use the same set. Per-cluster values are sentinels listed in its header. `hack/check-cilium.sh` renders the chart with them at every allowed version |
 | `internal/ciaccess/` | `hydra ci`: the CI deploy's ServiceAccount, RBAC and `hydra-ci-guard` admission policy, rendered from the clusters' hydra.yaml (Secret names, namespaces, the management cluster's name and address); `templates/access.yaml.tmpl`, golden-tested in `testdata/`. Never renders an empty Secret `resourceNames` (that grants every Secret) |
+| `hack/e2e/autoscaler.sh` | `make e2e-autoscaler`: a CAPD cluster on kind; hydra's Cluster Autoscaler takes the leader Lease over, scales a pool up and down and leaves a `scaleDown: false` pool alone; `hydra-ci-guard` refuses every autoscaler object outside its pinned shape and the machine policy refuses every Machine change but the delete mark |
 | `hack/e2e/oidc.sh` | `make e2e-oidc`: kind API server with hydra's rendered authentication config (read back from the KCP by `hack/e2e/authconfig`); in GitHub Actions the job's own OIDC token authenticates through `hydra ci token` |
 | `internal/render/testdata/*.golden.yaml` | expected output for each file in `examples/` |
 | `examples/` | user-facing `hydra.yaml` examples; every one is golden-tested |
@@ -71,7 +73,8 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
    provider's `docs/examples/`, which were verified on hardware. When you change a setting there,
    find the provider ticket that proved it, and keep the two in step.
 5. **Pinned versions are code.** Kubernetes default, Cilium (the catalogue's allowed and default
-   versions in `internal/addons`), kube-vip, bootstrap's kind node image,
+   versions in `internal/addons`), Cluster Autoscaler per Kubernetes minor
+   (`internal/addons/autoscaler.go`), kube-vip, bootstrap's kind node image,
    cert-manager, Cluster API, Hydra provider and CAAPH (`internal/bootstrap`; CAAPH's pin is also
    `cluster.AddonProviderVersion`, kept equal by a test), and addon chart versions
    (`internal/addons`) change only in a reviewed PR.
@@ -88,6 +91,7 @@ make lint          # golangci-lint, built with the pinned toolchain (see below)
 make verify        # go.mod tidy + gofmt
 make cilium-check  # render the Cilium chart with hydra's values at every allowed version (needs helm)
 make e2e           # kind management cluster via `hydra bootstrap`, dry-run every example, apply + prune (needs Docker)
+make e2e-autoscaler # CAPD cluster on kind: hydra's Cluster Autoscaler takes the Lease over, scales up and down; the CI guard and machine policy fence it (needs Docker)
 make e2e-cilium    # CAPD cluster on kind: hydra's Cilium proxy installs Cilium (nodes Ready), then upgrades it; hydra never says CNI ready before the agents roll out (needs Docker)
 make vuln          # govulncheck
 make actionlint    # lint .github/workflows
@@ -96,7 +100,7 @@ make dist          # release binaries + checksums into dist/
 
 CI (`.github/workflows/`): `ci.yml` (verify, test, build, lint, govulncheck, actionlint, and
 `VERSION is releasable`) on every PR;
-`e2e.yml` (the kind e2e, and the Cilium e2e on a CAPD cluster) on PRs touching code or examples and
+`e2e.yml` (the kind e2e, and the Cilium and Cluster Autoscaler e2es on CAPD clusters) on PRs touching code or examples and
 on main; `cilium-chart.yml` weekly and on values, catalogue or renderer changes; `release.yml` publishes binaries when `VERSION` is untagged on `main` (or
 on a hand-pushed `v*` tag; manual runs build an artifact only). Every job runs on GitHub-hosted
 runners. Actions are pinned by commit SHA; Dependabot keeps them and the Go modules current.

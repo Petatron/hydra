@@ -14,6 +14,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	"slices"
@@ -24,7 +25,9 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
+	"github.com/Petatron/hydra/internal/addons"
 	"github.com/Petatron/hydra/internal/config"
+	"github.com/Petatron/hydra/internal/render"
 )
 
 // The identity's fixed names. They are hydra's, not a site's: a site has one
@@ -71,7 +74,7 @@ var (
 	accessTemplate string
 
 	tmpl = template.Must(template.New("access").
-		Funcs(template.FuncMap{"q": strconv.Quote, "cel": celString, "list": quotedList, "usernameMatch": usernameMatch}).
+		Funcs(template.FuncMap{"q": strconv.Quote, "cel": celString, "celList": celList, "list": quotedList, "usernameMatch": usernameMatch}).
 		Option("missingkey=error").
 		Parse(accessTemplate))
 )
@@ -79,6 +82,10 @@ var (
 type namespace struct {
 	Name    string
 	Secrets []string
+	// Autoscalers name the Cluster Autoscaler objects hydra renders for the
+	// clusters here (<cluster>-cluster-autoscaler, PET-110): the only ones
+	// of their kinds CI may change.
+	Autoscalers []string
 }
 
 type data struct {
@@ -93,6 +100,25 @@ type data struct {
 	ProtectedEndpoint  string
 	Namespaces         []namespace
 	NamespaceNames     []string
+	// Autoscaled are the clusters, as namespace/name, whose autoscaler CI
+	// may write (never the management cluster's): the guard pins every
+	// autoscaler object CI writes to one of them.
+	Autoscaled []string
+	// MachinePolicy is the admission policy that fences every autoscaler's
+	// Machine updates, applied with this file.
+	MachinePolicy string
+	// MachinePolicyName names it, for CI's read of it.
+	MachinePolicyName string
+	// AutoscalerSuffix names an autoscaler: <cluster> + AutoscalerSuffix.
+	AutoscalerSuffix string
+	// ClusterLabelKey labels every object hydra renders with its cluster.
+	ClusterLabelKey string
+	// AutoscalerImages are the only images an autoscaler may run: the
+	// releases this hydra pins.
+	AutoscalerImages []string
+	// Scalable is a CEL map literal: for each cluster in Autoscaled, the
+	// MachineDeployments its autoscaler may scale.
+	Scalable string
 }
 
 // Render returns the access manifest for in, or why it cannot be rendered.
@@ -136,6 +162,9 @@ func build(in Input) (*data, error) {
 	// management cluster's is granted only when it is among Clusters: its Role
 	// is what authorizes plan's dry runs, and nothing else needs it.
 	secrets := map[string][]string{}
+	autoscalers := map[string][]string{}
+	var autoscaled []string
+	scalable := map[string][]string{}
 	seen := map[string]string{}
 	planned := false
 	for _, c := range in.Clusters {
@@ -158,6 +187,11 @@ func build(in Input) (*data, error) {
 			if _, ok := secrets[ns]; !ok {
 				secrets[ns] = nil
 			}
+			// Plan dry-runs its autoscaler's objects, which RBAC authorizes
+			// like the real write; the guard refuses the real one.
+			if c.Spec.RunsAutoscaler() {
+				autoscalers[ns] = append(autoscalers[ns], config.AutoscalerName(name))
+			}
 			continue // planned, never written; its Secrets are never granted
 		}
 		if strings.HasPrefix(name, mg.Metadata.Name+"-") {
@@ -176,6 +210,14 @@ func build(in Input) (*data, error) {
 			s = append(s, h.CredentialsSecretName)
 		}
 		secrets[ns] = s
+		if c.Spec.RunsAutoscaler() {
+			autoscalers[ns] = append(autoscalers[ns], config.AutoscalerName(name))
+			autoscaled = append(autoscaled, ns+"/"+name)
+			scalable[ns+"/"+name] = render.ScaledPools(c)
+		}
+	}
+	if err := checkAutoscalerPrefixes(in, mg); err != nil {
+		return nil, err
 	}
 	if _, shared := secrets[mg.Metadata.Namespace]; shared && !planned {
 		return nil, fmt.Errorf("namespace %s holds the management cluster %s and a cluster CI deploys, so CI would get write rights beside the management cluster without planning it: give the management cluster's hydra.yaml with -f too, or move the other cluster to a namespace of its own", mg.Metadata.Namespace, mg.Metadata.Name)
@@ -189,10 +231,20 @@ func build(in Input) (*data, error) {
 		Users:              slices.Sorted(slices.Values(in.Users)),
 		Protected:          mg.Metadata.Name,
 		ProtectedEndpoint:  endpoint,
+		Autoscaled:         slices.Sorted(slices.Values(autoscaled)),
+		MachinePolicy:      strings.TrimPrefix(string(render.MachinePolicy()), "---\n"),
+		MachinePolicyName:  render.MachinePolicyName,
+		AutoscalerSuffix:   config.AutoscalerSuffix,
+		ClusterLabelKey:    render.ClusterLabelKey,
+		AutoscalerImages:   autoscalerImages(),
+	}
+	if d.Scalable, err = celMap(scalable); err != nil {
+		return nil, err
 	}
 	for ns, s := range secrets {
 		slices.Sort(s)
-		d.Namespaces = append(d.Namespaces, namespace{Name: ns, Secrets: slices.Compact(s)})
+		a := slices.Sorted(slices.Values(autoscalers[ns]))
+		d.Namespaces = append(d.Namespaces, namespace{Name: ns, Secrets: slices.Compact(s), Autoscalers: a})
 		d.NamespaceNames = append(d.NamespaceNames, ns)
 	}
 	slices.SortFunc(d.Namespaces, func(a, b namespace) int { return strings.Compare(a.Name, b.Name) })
@@ -202,6 +254,27 @@ func build(in Input) (*data, error) {
 	}
 	d.Usernames = append(d.Usernames, d.Users...)
 	return d, nil
+}
+
+// checkAutoscalerPrefixes refuses a cluster whose autoscaler could scale
+// another cluster's pools. The guard admits an autoscaler Role whose scale
+// resourceNames start <cluster>-, the prefix every one of the cluster's
+// MachineDeployments has; that is only the cluster's own when no other
+// cluster in the namespace, the management cluster included, has a name
+// starting <cluster>- too.
+func checkAutoscalerPrefixes(in Input, mg *config.ClusterConfig) error {
+	all := append([]*config.ClusterConfig{mg}, in.Clusters...)
+	for _, c := range in.Clusters {
+		if !c.Spec.RunsAutoscaler() || c.Metadata.Name == mg.Metadata.Name {
+			continue
+		}
+		for _, o := range all {
+			if o.Metadata.Namespace == c.Metadata.Namespace && strings.HasPrefix(o.Metadata.Name, c.Metadata.Name+"-") {
+				return fmt.Errorf("cluster %s: hydra runs its Cluster Autoscaler, and the guard lets that scale MachineDeployments named %s-*, but cluster %s in the same namespace %s has names starting so too; rename one, or move it to another namespace", c.Metadata.Name, c.Metadata.Name, o.Metadata.Name, c.Metadata.Namespace)
+			}
+		}
+	}
+	return nil
 }
 
 // userRE is a token user hydra binds: the characters a prefixed sub
@@ -296,6 +369,46 @@ func celString(s string) (string, error) {
 		return "", fmt.Errorf("%q cannot be written into the policy", s)
 	}
 	return "'" + s + "'", nil
+}
+
+// celMap is a CEL map literal from string to a list of strings, in key order.
+func celMap(m map[string][]string) (string, error) {
+	entries := make([]string, 0, len(m))
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		key, err := celString(k)
+		if err != nil {
+			return "", err
+		}
+		v, err := celList(m[k])
+		if err != nil {
+			return "", err
+		}
+		entries = append(entries, key+": "+v)
+	}
+	return "{" + strings.Join(entries, ", ") + "}", nil
+}
+
+// autoscalerImages are the Cluster Autoscaler images this hydra pins.
+func autoscalerImages() []string {
+	tags := addons.ClusterAutoscalerTags()
+	images := make([]string, len(tags))
+	for i, t := range tags {
+		images[i] = addons.ClusterAutoscalerRepository + ":" + t
+	}
+	return images
+}
+
+// celList is a CEL list literal of strings.
+func celList(items []string) (string, error) {
+	q := make([]string, len(items))
+	for i, s := range items {
+		c, err := celString(s)
+		if err != nil {
+			return "", err
+		}
+		q[i] = c
+	}
+	return "[" + strings.Join(q, ", ") + "]", nil
 }
 
 // quotedList is a YAML flow-sequence body of double-quoted strings.

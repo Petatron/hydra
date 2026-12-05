@@ -29,6 +29,31 @@ var (
 	mdGVK           = schema.GroupVersionKind{Group: capiGroup, Version: capiVersion, Kind: "MachineDeployment"}
 	// hcpGVK is CAAPH's per-addon object (ADR-002).
 	hcpGVK = schema.GroupVersionKind{Group: addonsGroup, Version: "v1alpha1", Kind: render.KindHelmChartProxy}
+
+	// The cluster's Cluster Autoscaler on the management cluster (PET-110),
+	// in the order delete removes them.
+	autoscalerKinds = []schema.GroupVersionKind{
+		{Group: appsGroup, Version: "v1", Kind: kindDeployment},
+		{Group: rbacGroup, Version: "v1", Kind: kindRoleBinding},
+		{Group: rbacGroup, Version: "v1", Kind: kindRole},
+		{Group: "", Version: "v1", Kind: kindServiceAccount},
+	}
+	vapGVK        = schema.GroupVersionKind{Group: admissionGroup, Version: "v1", Kind: "ValidatingAdmissionPolicy"}
+	vapBindingGVK = schema.GroupVersionKind{Group: admissionGroup, Version: "v1", Kind: "ValidatingAdmissionPolicyBinding"}
+)
+
+// The kinds of the cluster's Cluster Autoscaler objects.
+const (
+	appsGroup          = "apps"
+	kindDeployment     = "Deployment"
+	kindRoleBinding    = "RoleBinding"
+	kindRole           = "Role"
+	kindServiceAccount = "ServiceAccount"
+)
+
+const (
+	rbacGroup      = "rbac.authorization.k8s.io"
+	admissionGroup = "admissionregistration.k8s.io"
 )
 
 // addonsGroup holds ClusterResourceSets and CAAPH's HelmChartProxies.
@@ -52,7 +77,7 @@ var (
 		{Group: "", Version: "v1", Kind: kindConfigMap},
 		hcpGVK,
 	}
-	ownedKinds = slices.Concat(withMachines, afterMachines)
+	ownedKinds = slices.Concat(withMachines, afterMachines, autoscalerKinds)
 )
 
 // CheckManagementCluster fails, before anything is written, when the target
@@ -94,6 +119,82 @@ func (m *Manager) CheckAddonProvider(objs []*unstructured.Unstructured) error {
 			strings.Join(why, " and "), hcpGVK.GroupVersion(), hcpGVK.Kind, AddonProviderVersion, strings.Join(undo, " and "), err)
 	}
 	return nil
+}
+
+// CheckAutoscalerPolicy fails, before anything is written, when objs run
+// the cluster's Cluster Autoscaler but the management cluster lacks the
+// admission policy that fences what it may change on Machines. The
+// autoscaler's Role grants update on every Machine in the namespace (Machine
+// names are generated, so they cannot be pinned), and only the policy keeps
+// that to the delete mark on its own cluster's workers (PET-110).
+func (m *Manager) CheckAutoscalerPolicy(ctx context.Context, objs []*unstructured.Unstructured) error {
+	if !slices.ContainsFunc(objs, isAutoscaler) {
+		return nil
+	}
+	fix := "`hydra bootstrap` and `hydra cluster pivot` install it with the providers; on a management cluster built otherwise, apply `hydra ci render`'s output (`hydra ci init` does) or `hydra cluster render --machine-policy`, or use spec.autoscaler: external"
+	for _, gvk := range []schema.GroupVersionKind{vapGVK, vapBindingGVK} {
+		o := &unstructured.Unstructured{}
+		o.SetGroupVersionKind(gvk)
+		err := m.C.Get(ctx, client.ObjectKey{Name: render.MachinePolicyName}, o)
+		switch {
+		case apierrors.IsNotFound(err), meta.IsNoMatchError(err):
+			return fmt.Errorf("hydra runs this cluster's Cluster Autoscaler, but the management cluster has no %s %s, which fences what the autoscaler may change on Machines: %s", gvk.Kind, render.MachinePolicyName, fix)
+		case apierrors.IsForbidden(err):
+			return fmt.Errorf("hydra runs this cluster's Cluster Autoscaler, and checks first that the management cluster has the %s %s, but this identity may not read it: %s (%w)", gvk.Kind, render.MachinePolicyName, fix, err)
+		case err != nil:
+			return fmt.Errorf("reading %s %s: %w", gvk.Kind, render.MachinePolicyName, err)
+		}
+		if gvk == vapGVK {
+			if v := o.GetAnnotations()[render.MachinePolicyVersionKey]; v != render.MachinePolicyVersion {
+				return fmt.Errorf("the management cluster's %s %s is version %q, and this hydra needs %q: %s", gvk.Kind, render.MachinePolicyName, v, render.MachinePolicyVersion, fix)
+			}
+			continue
+		}
+		// A binding that only warns or audits, or binds another policy,
+		// fences nothing.
+		policy, _, _ := unstructured.NestedString(o.Object, "spec", "policyName")
+		actions, _, _ := unstructured.NestedStringSlice(o.Object, "spec", "validationActions")
+		if policy != render.MachinePolicyName || !slices.Contains(actions, "Deny") {
+			return fmt.Errorf("the management cluster's %s %s binds policy %q with actions %v, and must bind %s with Deny: %s", gvk.Kind, render.MachinePolicyName, policy, actions, render.MachinePolicyName, fix)
+		}
+	}
+	return nil
+}
+
+// IsAutoscalerObject reports whether o is one of cluster's Cluster
+// Autoscaler objects as render makes them: one of the autoscaler's kinds,
+// named <cluster>-cluster-autoscaler.
+func IsAutoscalerObject(o *unstructured.Unstructured, cluster string) bool {
+	return slices.Contains(autoscalerKinds, o.GroupVersionKind()) && o.GetName() == config.AutoscalerName(cluster)
+}
+
+// DeleteAutoscaler deletes the cluster's Cluster Autoscaler objects, the
+// Deployment first: only those labelled for the cluster and named as render
+// names them.
+func (m *Manager) DeleteAutoscaler(ctx context.Context, namespace, name string) error {
+	for _, gvk := range autoscalerKinds {
+		items, err := m.listLabelled(ctx, namespace, name, gvk)
+		if err != nil {
+			return err
+		}
+		for i := range items {
+			o := &items[i]
+			if o.GetName() != config.AutoscalerName(name) || o.GetDeletionTimestamp() != nil {
+				continue
+			}
+			if err := m.deleteExactly(ctx, o); err != nil {
+				return err
+			}
+			m.logf("deleted %s", describe(o))
+		}
+	}
+	return nil
+}
+
+// isAutoscaler reports whether o is a rendered Cluster Autoscaler Deployment.
+func isAutoscaler(o *unstructured.Unstructured) bool {
+	return o.GetKind() == kindDeployment && o.GroupVersionKind().Group == appsGroup &&
+		o.GetName() == config.AutoscalerName(o.GetLabels()[render.ClusterLabelKey])
 }
 
 // AddonProviderVersion is the CAAPH release this CLI renders for; it must

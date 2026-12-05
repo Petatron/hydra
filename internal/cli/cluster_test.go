@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/Petatron/hydra/internal/cluster"
 	"github.com/Petatron/hydra/internal/config"
+	"github.com/Petatron/hydra/internal/render"
 )
 
 const testKubeconfig = `apiVersion: v1
@@ -481,7 +483,7 @@ func TestCluRunCreateChecksHypervisorCredentials(t *testing.T) {
 		}}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var objsIn []client.Object
+			objsIn := machinePolicyObjects()
 			if tc.secret != nil {
 				objsIn = append(objsIn, tc.secret)
 			}
@@ -1534,5 +1536,20 @@ func TestCluRunCreateUnrecordedCNIChange(t *testing.T) {
 				t.Fatalf("want %q, got %v", tc.want, err)
 			}
 		})
+	}
+}
+
+// machinePolicyObjects are the management cluster's autoscaler Machine
+// policy and binding, which apply requires before it runs an autoscaler.
+func machinePolicyObjects() []client.Object {
+	objectMeta := func() metav1.ObjectMeta {
+		return metav1.ObjectMeta{Name: render.MachinePolicyName, Annotations: map[string]string{render.MachinePolicyVersionKey: render.MachinePolicyVersion}}
+	}
+	return []client.Object{
+		&admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: objectMeta()},
+		&admissionregistrationv1.ValidatingAdmissionPolicyBinding{ObjectMeta: objectMeta(), Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        render.MachinePolicyName,
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+		}},
 	}
 }

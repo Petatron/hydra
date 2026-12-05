@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/Petatron/hydra/internal/addons"
+	"github.com/Petatron/hydra/internal/config"
 	"github.com/Petatron/hydra/internal/render"
 )
 
@@ -108,6 +109,12 @@ func classify(o *unstructured.Unstructured, pc pruneContext) Orphan {
 			out.Action, out.Why = PruneNeedsFlag, "pool removed from hydra.yaml; no --prune-pools value names it alone, so delete the MachineDeployment by hand"
 		default:
 			out.Action, out.Why = PruneNeedsFlag, "pool removed from hydra.yaml; deleting it deletes its machines and VMs, so it needs --prune-pools="+flag
+		}
+	case kindDeployment, kindRoleBinding, kindRole, kindServiceAccount:
+		if o.GetName() == config.AutoscalerName(pc.cluster) {
+			out.Action, out.Why = PruneDelete, "hydra no longer runs this cluster's Cluster Autoscaler (spec.autoscaler: external, or no autoscaled pool); the pools stay at their size until something else does"
+		} else {
+			out.Action, out.Why = PruneNever, "labelled for the cluster, but not hydra's autoscaler"
 		}
 	default:
 		// The Cluster's own objects and the CNI's are never pruned: they are

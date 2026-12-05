@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/Petatron/hydra/internal/config"
+	"github.com/Petatron/hydra/internal/render"
 )
 
 // Versions pinned in this CLI. clusterctl installs exactly these; a provider
@@ -123,6 +124,10 @@ type Cluster interface {
 	// Clusters, Machines, HydraClusters and HydraMachines, as "Kind ns/name".
 	// It errors rather than answering "none" when it cannot tell.
 	Clusters(ctx context.Context) ([]string, error)
+	// ApplyMachinePolicy server-side applies the admission policy that
+	// fences what the autoscalers hydra runs here may change on Machines
+	// (render.MachinePolicy).
+	ApplyMachinePolicy(ctx context.Context) error
 }
 
 // SecretInfo describes an existing Secret without its values.
@@ -293,6 +298,12 @@ func (b *Bootstrapper) ensureProviders(ctx context.Context, cl Cluster, what, re
 	if err := cl.WaitProvidersAvailable(ctx); err != nil {
 		return fmt.Errorf("providers not available: %w (run the same command again to keep waiting)", err)
 	}
+	// With the providers: the cluster's Machines exist only once they do,
+	// and an autoscaler hydra runs here is refused until it is in place.
+	if err := cl.ApplyMachinePolicy(ctx); err != nil {
+		return fmt.Errorf("applying the admission policy %s: %w (run the same command again to continue)", render.MachinePolicyName, err)
+	}
+	b.logf("admission policy %s (version %s) applied", render.MachinePolicyName, render.MachinePolicyVersion)
 	return nil
 }
 

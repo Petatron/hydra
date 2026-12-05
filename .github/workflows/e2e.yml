@@ -78,6 +78,35 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: make e2e-cilium
 
+  # hydra's Cluster Autoscaler on the management cluster (PET-110): a CAPD
+  # workload cluster with two pools; the autoscaler takes the leader Lease
+  # over from one already running, scales a pool up for pending pods and back
+  # down, and leaves a scaleDown: false pool alone. The CI deploy's access may
+  # create only the autoscaler's objects, in their pinned shape, and the
+  # machine policy fences what the autoscaler may change on a Machine. See
+  # hack/e2e/autoscaler.sh.
+  autoscaler:
+    permissions:
+      contents: read
+    name: Cluster Autoscaler e2e (CAPD)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Raise inotify limits for CAPD
+        run: |
+          sudo sysctl -w fs.inotify.max_user_watches=1048576
+          sudo sysctl -w fs.inotify.max_user_instances=8192
+      - name: Run the Cluster Autoscaler e2e test
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: make e2e-autoscaler
+
   # A deploy with no stored credential (PET-106): a kind API server runs with
   # the authentication configuration hydra renders, trusting GitHub Actions'
   # OIDC tokens for this repository and workflow; this job's own token, via

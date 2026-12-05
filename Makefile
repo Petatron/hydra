@@ -67,6 +67,10 @@ e2e: ## Bootstrap a kind management cluster, dry-run every example, and apply an
 e2e-oidc: ## kind API server with hydra's rendered authentication config; in GitHub Actions, the job's OIDC token authenticates through hydra ci token (needs Docker)
 	./hack/e2e/oidc.sh
 
+.PHONY: e2e-autoscaler
+e2e-autoscaler: ## CAPD cluster on kind: hydra's Cluster Autoscaler on the management cluster takes the Lease over, scales a pool up and down, and CI and the autoscaler are fenced (needs Docker)
+	./hack/e2e/autoscaler.sh
+
 .PHONY: e2e-cilium
 e2e-cilium: ## CAPD cluster on kind: hydra's Cilium HelmChartProxy installs Cilium, then upgrades it (needs Docker)
 	./hack/e2e/cilium.sh

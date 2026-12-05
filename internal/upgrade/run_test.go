@@ -56,6 +56,7 @@ spec:
     autoscaling:
       min: 1
       max: 3
+  autoscaler: external
 `
 
 func loadConfig(t *testing.T, version string) *config.ClusterConfig {
@@ -757,5 +758,57 @@ func TestMaxPassesFollowsThePools(t *testing.T) {
 		if need := 2 * (n + 1); maxPasses(n) < need {
 			t.Errorf("%d pools: bound %d, need at least %d", n, maxPasses(n), need)
 		}
+	}
+}
+
+// hydra pins its autoscaler per minor: a target minor with no pin is refused
+// before anything is applied, even when the remote checks are skipped.
+func TestHydraAutoscalerUnpinnedMinorRefused(t *testing.T) {
+	c, err := config.Parse([]byte(strings.Replace(strings.Replace(testConfig, "%s", "v1.35.3", 1), "autoscaler: external", "autoscaler: hydra", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := newFakeCluster(t, c, "v1.35.3", nil)
+	u, out := fc.upgrader(c, nil)
+	u.Remote = nil
+	err = u.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "pins none for v1.36") {
+		t.Fatalf("want the pin refusal, got %v\n%s", err, out)
+	}
+	if strings.Contains(out.String(), "skipping the remote checks") {
+		t.Fatalf("refused only after skipping remote checks:\n%s", out)
+	}
+	if len(fc.applied) != 0 {
+		t.Fatalf("applied %v", fc.applied)
+	}
+}
+
+// hydra's autoscaler Deployment carries the image of the minor last applied,
+// which is not drift: Compose leaves it out, and keeps its RBAC.
+func TestComposeLeavesOutHydrasAutoscalerDeployment(t *testing.T) {
+	c, err := config.Parse([]byte(strings.Replace(strings.Replace(testConfig, "%s", "v1.35.3", 1), "autoscaler: external", "autoscaler: hydra", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := renderFunc(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pick(all, "Deployment", config.AutoscalerName(c.Metadata.Name)) == nil {
+		t.Fatal("the fixture renders no autoscaler Deployment")
+	}
+	u := &Upgrader{Config: c, Render: renderFunc}
+	objs, err := u.Compose(Live{ControlPlane: Part{Version: v("v1.35.3")}, Pools: []Part{{Name: "a", Version: v("v1.35.3")}, {Name: "b", Version: v("v1.35.3")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pick(objs, "Deployment", config.AutoscalerName(c.Metadata.Name)) != nil {
+		t.Error("Compose kept the autoscaler Deployment")
+	}
+	if pick(objs, "Role", config.AutoscalerName(c.Metadata.Name)) == nil {
+		t.Error("Compose dropped the autoscaler Role")
+	}
+	if len(objs) != len(all)-1 {
+		t.Errorf("Compose returned %d objects, want %d", len(objs), len(all)-1)
 	}
 }

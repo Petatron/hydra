@@ -915,6 +915,10 @@ func (m *Manager) Delete(ctx context.Context, namespace, name string, timeout ti
 		if err := checkOwner(cl, name, adopt); err != nil {
 			return err
 		}
+		// The autoscaler first, so it stops scaling pools being torn down.
+		if err := m.DeleteAutoscaler(ctx, namespace, name); err != nil {
+			return err
+		}
 		if err := m.deleteExactly(ctx, cl); err != nil {
 			return err
 		}
@@ -931,7 +935,10 @@ func (m *Manager) Delete(ctx context.Context, namespace, name string, timeout ti
 		return err
 	}
 	// Phase 2: nothing references these any more.
-	return m.deleteLabelled(ctx, namespace, name, afterMachines)
+	if err := m.deleteLabelled(ctx, namespace, name, afterMachines); err != nil {
+		return err
+	}
+	return m.DeleteAutoscaler(ctx, namespace, name)
 }
 
 // Labelled lists every object labelled for the cluster, as delete would find

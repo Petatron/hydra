@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -531,15 +532,25 @@ type createOptions struct {
 // runCreate is create's body after the management cluster is resolved: every
 // check that can refuse, the apply, the wait and the kubeconfig write. It
 // returns where the kubeconfig was written ("" when not waiting).
+// checkManagementCluster refuses a management cluster that cannot take objs:
+// not a management cluster, no addon provider for their proxies, or no
+// machine policy for their Cluster Autoscaler.
+func checkManagementCluster(ctx context.Context, m *cluster.Manager, objs []*unstructured.Unstructured) error {
+	if err := m.CheckManagementCluster(); err != nil {
+		return err
+	}
+	if err := m.CheckAddonProvider(objs); err != nil {
+		return err
+	}
+	return m.CheckAutoscalerPolicy(ctx, objs)
+}
+
 func runCreate(ctx context.Context, cmd *cobra.Command, t *target, cfg *config.ClusterConfig, objs []*unstructured.Unstructured, o createOptions) (string, error) {
 	kubeconfigOut, timeout, wait, adopt, forceConflicts := o.kubeconfigOut, o.timeout, o.wait, o.adopt, o.forceConflicts
 	m := t.m
 	ns, name := cfg.Metadata.Namespace, cfg.Metadata.Name
 	// Everything that can refuse runs before the first write.
-	if err := m.CheckManagementCluster(); err != nil {
-		return "", err
-	}
-	if err := m.CheckAddonProvider(objs); err != nil {
+	if err := checkManagementCluster(ctx, m, objs); err != nil {
 		return "", err
 	}
 	st, err := m.State(ctx, ns, name)
@@ -837,6 +848,9 @@ them would do. Templates still in use are re-checked by apply after it applies.`
 			}
 			if err := t.m.CheckAddonProvider(objs); err != nil {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "! addons: create refuses this: %v\n", err)
+			}
+			if err := t.m.CheckAutoscalerPolicy(contextOf(cmd), objs); err != nil {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "! autoscaler: apply refuses this: %v\n", err)
 			}
 			if unprotected, err := t.m.UnprotectedRoll(contextOf(cmd), objs, cfg.Metadata.Namespace, cfg.Metadata.Name); err != nil {
 				return err
@@ -1181,7 +1195,7 @@ func writeKubeconfig(path string, kc []byte, explicit bool) error {
 // without refusing it: deprecated name-only entries (with the full form to
 // write instead) and user addons hydra installs without vetting.
 func printAddonNotes(cmd *cobra.Command, cfg *config.ClusterConfig) {
-	for _, n := range cfg.AddonNotes() {
+	for _, n := range slices.Concat(cfg.AddonNotes(), cfg.AutoscalerNotes()) {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "note: %s\n", n)
 	}
 }

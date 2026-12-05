@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -27,6 +28,9 @@ import (
 	clusterctl "sigs.k8s.io/cluster-api/cmd/clusterctl/client"
 	clusterctlconfig "sigs.k8s.io/cluster-api/cmd/clusterctl/client/config"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
+
+	"github.com/Petatron/hydra/internal/render"
 )
 
 // capiGroup is Cluster API's core API group.
@@ -356,6 +360,25 @@ func (k *KubeCluster) ApplySecret(ctx context.Context, namespace, name string, d
 		WithLabels(labels).
 		WithData(data)
 	return k.c.Apply(ctx, s, client.FieldOwner(FieldManager), client.ForceOwnership)
+}
+
+// ApplyMachinePolicy server-side applies render.MachinePolicy, taking over
+// any field another manager set: the policy is hydra's.
+func (k *KubeCluster) ApplyMachinePolicy(ctx context.Context) error {
+	for doc := range bytes.SplitSeq(render.MachinePolicy(), []byte("\n---\n")) {
+		var m map[string]any
+		if err := yaml.Unmarshal(doc, &m); err != nil {
+			return fmt.Errorf("parsing the policy: %w", err)
+		}
+		if len(m) == 0 {
+			continue
+		}
+		o := &unstructured.Unstructured{Object: m}
+		if err := k.c.Apply(ctx, client.ApplyConfigurationFromUnstructured(o), client.FieldOwner(FieldManager), client.ForceOwnership); err != nil {
+			return fmt.Errorf("%s %s: %w", o.GetKind(), o.GetName(), err)
+		}
+	}
+	return nil
 }
 
 // managedKinds are the objects whose presence means this management cluster

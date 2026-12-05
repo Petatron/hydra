@@ -158,6 +158,9 @@ func (c *ClusterConfig) applyDefaults() {
 	if s.Hypervisor != nil && s.Hypervisor.CredentialsSecretName == "" {
 		s.Hypervisor.CredentialsSecretName = c.Metadata.Name + "-libvirt-pki"
 	}
+	if s.Autoscaler == "" {
+		s.Autoscaler = AutoscalerHydra
+	}
 	if s.Image.Bootstrap == "" {
 		s.Image.Bootstrap = BootstrapPackages
 	}
@@ -270,10 +273,35 @@ func (c *ClusterConfig) Validate() error {
 	}
 	c.validateNetwork(&errs)
 	c.validateMachines(&errs)
+	c.validateAutoscaler(&errs)
 	c.validateAddons(&errs)
 	c.validateAuthentication(&errs)
 	return errs.err()
 }
+
+func (c *ClusterConfig) validateAutoscaler(errs *fieldErrors) {
+	s := &c.Spec
+	switch s.Autoscaler {
+	case AutoscalerHydra:
+		if !s.RunsAutoscaler() || !versionRE.MatchString(s.KubernetesVersion) {
+			return
+		}
+		if _, ok := addons.ClusterAutoscalerImage(s.KubernetesMinor()); !ok {
+			errs.add("spec.autoscaler", "this hydra pins no Cluster Autoscaler for Kubernetes %s, and the pools are autoscaled: Cluster Autoscaler's minor tracks Kubernetes'. Use a minor this hydra pins, a hydra release that pins %s, or autoscaler: %s and run your own", s.KubernetesMinor(), s.KubernetesMinor(), AutoscalerExternal)
+		}
+	case AutoscalerExternal:
+	default:
+		errs.add("spec.autoscaler", "must be %q or %q, got %q", AutoscalerHydra, AutoscalerExternal, s.Autoscaler)
+	}
+}
+
+// AutoscalerSuffix names a cluster's Cluster Autoscaler objects on the
+// management cluster: <cluster>-cluster-autoscaler (at most 51 characters,
+// as a cluster name is at most 32).
+const AutoscalerSuffix = "-cluster-autoscaler"
+
+// AutoscalerName is the name of a cluster's Cluster Autoscaler objects.
+func AutoscalerName(cluster string) string { return cluster + AutoscalerSuffix }
 
 // cidrFields pairs the cluster-wide CIDR fields with their names.
 func (n *NetworkSpec) cidrFields() []struct{ name, v string } {

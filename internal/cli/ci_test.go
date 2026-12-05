@@ -646,10 +646,11 @@ func TestCIInitRemovesAnIdentityBeforeNarrowingThePolicy(t *testing.T) {
 			b, _ := json.Marshal(obj)
 			var m struct {
 				Kind     string
+				Metadata struct{ Name string }
 				Subjects []map[string]any
 			}
 			_ = json.Unmarshal(b, &m)
-			if m.Kind == "RoleBinding" || m.Kind == "ValidatingAdmissionPolicy" {
+			if m.Kind == "RoleBinding" || (m.Kind == "ValidatingAdmissionPolicy" && m.Metadata.Name == ciaccess.PolicyName) {
 				order = append(order, fmt.Sprintf("%s/%d", m.Kind, len(m.Subjects)))
 			}
 			return c.Apply(ctx, obj, opts...)

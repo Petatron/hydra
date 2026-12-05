@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/Petatron/hydra/internal/addons"
 	"github.com/Petatron/hydra/internal/cluster"
 	"github.com/Petatron/hydra/internal/config"
 	"github.com/Petatron/hydra/internal/render"
@@ -304,7 +305,13 @@ func (u *Upgrader) Compose(l Live) ([]*unstructured.Unstructured, error) {
 			}
 		}
 	}
-	return base, nil
+	// hydra's autoscaler runs the release pinned for the minor it was last
+	// applied at, which an upgrade does not change: hydra.yaml applied with
+	// the new kubernetesVersion moves it afterwards. Its image says nothing
+	// about whether hydra.yaml matches the cluster, so it is left out.
+	return slices.DeleteFunc(base, func(o *unstructured.Unstructured) bool {
+		return o.GetKind() == "Deployment" && o.GetName() == config.AutoscalerName(u.name())
+	}), nil
 }
 
 // stageObjects are what a stage applies: the KubeadmControlPlane at the
@@ -390,6 +397,16 @@ func (u *Upgrader) preflight(ctx context.Context) error {
 			Fix:    "build an image carrying " + u.Target.String() + " and upgrade by hand, or switch the cluster to bootstrap: packages",
 		}
 	}
+	// hydra's autoscaler is pinned per minor in this binary: no network
+	// needed to know there is none for the target.
+	if s := &at(u.Config, u.Target).Spec; s.RunsAutoscaler() {
+		if _, ok := addons.ClusterAutoscalerImage(s.KubernetesMinor()); !ok {
+			return &Refusal{
+				Reason: fmt.Sprintf("hydra runs this cluster's Cluster Autoscaler, and pins none for %s: Cluster Autoscaler's minor tracks Kubernetes'", u.Target.MinorString()),
+				Fix:    "use a hydra release that pins one for " + u.Target.MinorString() + ", stay on the current minor, or set spec.autoscaler: external and run your own",
+			}
+		}
+	}
 	if u.Remote == nil {
 		u.logf("skipping the remote checks (pkgs.k8s.io, Cluster Autoscaler images), as asked")
 		return nil
@@ -411,13 +428,13 @@ func (u *Upgrader) preflight(ctx context.Context) error {
 	// Whatever the first stage of this run is: a run that resumes on a pool
 	// must stop for a missing Cluster Autoscaler release just as one that
 	// starts the control plane does.
+	// Only for an autoscaler someone else runs (external); hydra's was
+	// checked against its pins above.
 	var autoscaled []string
-	for _, p := range u.Config.Spec.NodePools {
-		if p.Autoscaling != nil {
-			autoscaled = append(autoscaled, p.Name)
-		}
+	for _, p := range u.Config.Spec.AutoscaledPools() {
+		autoscaled = append(autoscaled, p.Name)
 	}
-	if len(autoscaled) == 0 {
+	if len(autoscaled) == 0 || u.Config.Spec.RunsAutoscaler() {
 		return nil
 	}
 	tags, err := u.Remote.AutoscalerTags(ctx, u.Target)
@@ -548,11 +565,12 @@ func (u *Upgrader) finish(start time.Time) {
 	if u.Config.Spec.KubernetesVersion != u.Target.String() {
 		u.logf("now set kubernetesVersion: %s in hydra.yaml; until then create refuses, and plan shows the difference", u.Target)
 	}
-	for _, p := range u.Config.Spec.NodePools {
-		if p.Autoscaling != nil {
-			u.logf("autoscaled pools: run a Cluster Autoscaler %s.x release to match", u.Target.MinorString())
-			break
-		}
+	switch s := &u.Config.Spec; {
+	case s.RunsAutoscaler():
+		image, _ := addons.ClusterAutoscalerImage(u.Target.MinorString())
+		u.logf("hydra's Cluster Autoscaler still runs the previous minor's release: applying hydra.yaml with the new kubernetesVersion moves it to %s", image)
+	case len(s.AutoscaledPools()) > 0:
+		u.logf("autoscaled pools: run a Cluster Autoscaler %s.x release to match", u.Target.MinorString())
 	}
 	u.logf("each upgraded pool's previous KubeadmConfigTemplate is left in place for its old MachineSets; plan lists it as orphaned")
 }

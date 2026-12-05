@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/Petatron/hydra/internal/bootstrap"
 	"github.com/Petatron/hydra/internal/cluster"
@@ -109,6 +110,10 @@ type pivotOptions struct {
 	finishSplit bool
 	// rerun names the command to run again in messages; empty means pivot.
 	rerun string
+	// autoscaler are the cluster's rendered Cluster Autoscaler objects, if
+	// hydra runs it. clusterctl move does not carry them, so a verified
+	// pivot applies them on the target and removes them from the source.
+	autoscaler []*unstructured.Unstructured
 }
 
 // targetKubeconfigFile returns a file holding the target kubeconfig, for
@@ -186,6 +191,9 @@ func runPivot(ctx context.Context, cmd *cobra.Command, src *target, cfg config.M
 		return err
 	}
 	_, _ = fmt.Fprintf(out, "cluster %s/%s now manages itself; pass %s as --management-kubeconfig to hydra from here on\n", cfg.Namespace, cfg.Name, targetFile)
+	if err := moveAutoscaler(ctx, out, src, tc, cfg, o.autoscaler, targetFile); err != nil {
+		return err
+	}
 	if !src.bootstrapKind || o.keepBootstrap {
 		return nil
 	}
@@ -195,6 +203,46 @@ func runPivot(ctx context.Context, cmd *cobra.Command, src *target, cfg config.M
 	}
 	// Delete refuses if the kind cluster still manages anything.
 	return b.Delete(ctx, cfg.Name, false)
+}
+
+// moveAutoscaler starts the cluster's Cluster Autoscaler on the cluster
+// itself and then removes the source's. clusterctl move carries neither the
+// Deployment nor its RBAC, and the source's, its node groups gone, would
+// otherwise idle on and keep the cluster's leader Lease, so the target's
+// never acted. The Lease keeps the two from acting at once. With no
+// autoscaler rendered (spec.autoscaler: external, or no autoscaled pool),
+// one hydra ran on the source before is still removed.
+func moveAutoscaler(ctx context.Context, out io.Writer, src *target, tc client.Client, cfg config.Metadata, objs []*unstructured.Unstructured, targetFile string) error {
+	if len(objs) == 0 {
+		if err := src.m.DeleteAutoscaler(ctx, cfg.Namespace, cfg.Name); err != nil {
+			return fmt.Errorf("the cluster moved, but removing the Cluster Autoscaler hydra ran for it on the %s failed: %w; rerun pivot", src.source, err)
+		}
+		return nil
+	}
+	tm := &cluster.Manager{C: tc, Out: out}
+	if err := tm.CheckAutoscalerPolicy(ctx, objs); err != nil {
+		return fmt.Errorf("the cluster moved, but its Cluster Autoscaler was not started there: %w. The source's keeps running until then; fix this and run `hydra cluster apply --management-kubeconfig %s`, then rerun pivot", err, targetFile)
+	}
+	if err := tm.Apply(ctx, objs, cfg.Name, false); err != nil {
+		return fmt.Errorf("the cluster moved, but starting its Cluster Autoscaler there failed: %w. The source's keeps running; rerun pivot", err)
+	}
+	if err := src.m.DeleteAutoscaler(ctx, cfg.Namespace, cfg.Name); err != nil {
+		return fmt.Errorf("the cluster's Cluster Autoscaler runs on the cluster itself now, but removing the %s's failed: %w. Until it is gone it may hold the leader Lease; rerun pivot", src.source, err)
+	}
+	_, _ = fmt.Fprintf(out, "cluster %s/%s runs its own Cluster Autoscaler now; removed the %s's\n", cfg.Namespace, cfg.Name, src.source)
+	return nil
+}
+
+// autoscalerObjects are the rendered objects of the cluster's Cluster
+// Autoscaler, in render's order.
+func autoscalerObjects(cfg *config.ClusterConfig, objs []*unstructured.Unstructured) []*unstructured.Unstructured {
+	var out []*unstructured.Unstructured
+	for _, o := range objs {
+		if cluster.IsAutoscalerObject(o, cfg.Metadata.Name) {
+			out = append(out, o)
+		}
+	}
+	return out
 }
 
 func newPivotCommand() *cobra.Command {
@@ -243,6 +291,11 @@ is the cluster itself by its certificate authority before moving anything.`,
 			ctx, stop := interruptible(cmd)
 			defer stop()
 			o.configFile = file
+			objs, err := renderObjects(cfg)
+			if err != nil {
+				return err
+			}
+			o.autoscaler = autoscalerObjects(cfg, objs)
 			return runPivot(ctx, cmd, t, cfg.Metadata, o)
 		},
 	}
@@ -298,6 +351,7 @@ func probeTCP(addr string) (bool, error) {
 func runSelfHosted(ctx context.Context, cmd *cobra.Command, cfg *config.ClusterConfig, objs []*unstructured.Unstructured, credentialsDir string, co createOptions, po pivotOptions) error {
 	out := cmd.ErrOrStderr()
 	md := cfg.Metadata
+	po.autoscaler = autoscalerObjects(cfg, objs)
 	path := po.clusterKubeconfig
 	if path == "" {
 		path = md.Name + ".kubeconfig"

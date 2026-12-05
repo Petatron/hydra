@@ -59,6 +59,22 @@ func (a AddonSpec) ResolveAddon() addons.Resolved {
 	return r
 }
 
+// AutoscalerNotes are what hydra says about who sizes the autoscaled pools:
+// with autoscaler external, that it runs no Cluster Autoscaler for them.
+func (c *ClusterConfig) AutoscalerNotes() []string {
+	s := &c.Spec
+	pools := s.AutoscaledPools()
+	if s.Autoscaler != AutoscalerExternal || len(pools) == 0 {
+		return nil
+	}
+	names := make([]string, len(pools))
+	for i, p := range pools {
+		names[i] = p.Name
+	}
+	return []string{fmt.Sprintf("spec.autoscaler: external: hydra runs no Cluster Autoscaler, so pools %s stay at their size until one runs for them (node group discovery clusterapi:namespace=%s,clusterName=%s)",
+		strings.Join(names, ", "), c.Metadata.Namespace, c.Metadata.Name)}
+}
+
 // AddonNotes are what hydra says about spec.addons without refusing it: each
 // name-only entry is deprecated, with the full form to write instead (it
 // renders the same proxy spec, so switching to it reinstalls nothing), and

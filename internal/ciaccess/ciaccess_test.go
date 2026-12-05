@@ -181,7 +181,10 @@ func TestRenderPutsThePolicyFirst(t *testing.T) {
 			kinds = append(kinds, m["kind"].(string))
 		}
 	}
-	if len(kinds) < 4 || kinds[0] != "ValidatingAdmissionPolicy" || kinds[1] != "ValidatingAdmissionPolicyBinding" || kinds[2] != "Namespace" || kinds[3] != "Namespace" {
+	// Both policies (the guard, then the autoscaler Machine fence) before
+	// anything that grants a right.
+	want := []string{"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "Namespace", "Namespace"}
+	if len(kinds) < len(want) || !slices.Equal(kinds[:len(want)], want) {
 		t.Errorf("order = %v", kinds)
 	}
 }
