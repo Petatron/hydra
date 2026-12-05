@@ -116,6 +116,9 @@ type data struct {
 	// AutoscalerImages are the only images an autoscaler may run: the
 	// releases this hydra pins.
 	AutoscalerImages []string
+	// The autoscaler's pinned mount and resources (render's Autoscaler*
+	// constants).
+	AutoscalerMountPath, AutoscalerCPURequest, AutoscalerMemoryRequest, AutoscalerMemoryLimit string
 	// AutoscalerArgs is a CEL list expression of the arguments an autoscaler
 	// must run with, render.AutoscalerArgs for the object's namespace and
 	// cluster.
@@ -241,6 +244,11 @@ func build(in Input) (*data, error) {
 		AutoscalerSuffix:   config.AutoscalerSuffix,
 		ClusterLabelKey:    render.ClusterLabelKey,
 		AutoscalerImages:   autoscalerImages(),
+
+		AutoscalerMountPath:     render.AutoscalerMountPath,
+		AutoscalerCPURequest:    render.AutoscalerCPURequest,
+		AutoscalerMemoryRequest: render.AutoscalerMemoryRequest,
+		AutoscalerMemoryLimit:   render.AutoscalerMemoryLimit,
 	}
 	if d.Scalable, err = celMap(scalable); err != nil {
 		return nil, err

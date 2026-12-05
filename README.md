@@ -573,7 +573,8 @@ Each piece is derived from the files:
 - **Cluster Autoscalers:** for each cluster with an autoscaled pool and `autoscaler: hydra`, CI may
   create, change or delete only `<name>-cluster-autoscaler`'s Deployment, ServiceAccount, Role and
   RoleBinding, and the policy pins their shape: a pinned image with exactly hydra's arguments, the
-  cluster's own kubeconfig Secret as the only volume, no host access, and a Role that reads
+  cluster's own kubeconfig Secret as the only volume at hydra's read-only mount, no environment,
+  hydra's resources, no host access, and a Role that reads
   Cluster API objects and scales only that cluster's autoscaled pools, by name. CI may list those
   four kinds in every namespace it deploys to, so `plan` and prune can find an autoscaler
   hydra.yaml no longer renders. CI may delete an autoscaler while the access it runs with still

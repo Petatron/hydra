@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -63,6 +64,9 @@ func TestMoveAutoscaler(t *testing.T) {
 		return &appsv1.Deployment{ObjectMeta: metaWithClusterLabel(cfg.Metadata.Namespace, name, cfg.Metadata.Name)}
 	}
 	ctx := context.Background()
+	orig := waitAutoscaler
+	t.Cleanup(func() { waitAutoscaler = orig })
+	waitAutoscaler = func(context.Context, *cluster.Manager, string, string) error { return nil }
 
 	t.Run("moves", func(t *testing.T) {
 		sc := schemeClient(t, srcDeployment())
@@ -77,6 +81,24 @@ func TestMoveAutoscaler(t *testing.T) {
 		}
 		if err := sc.Get(ctx, client.ObjectKey{Namespace: cfg.Metadata.Namespace, Name: name}, &appsv1.Deployment{}); err == nil {
 			t.Error("the source's autoscaler still runs")
+		}
+	})
+
+	t.Run("target never available", func(t *testing.T) {
+		waitAutoscaler = func(context.Context, *cluster.Manager, string, string) error {
+			return errors.New("Deployment ns/x did not become available within 5m0s: 0 of 1 pods available")
+		}
+		t.Cleanup(func() { waitAutoscaler = func(context.Context, *cluster.Manager, string, string) error { return nil } })
+		sc := schemeClient(t, srcDeployment())
+		tc := schemeClient(t, machinePolicyObjects()...)
+		var out bytes.Buffer
+		src := &target{m: &cluster.Manager{C: sc, Out: &out}, source: "bootstrap cluster"}
+		err := moveAutoscaler(ctx, &out, src, tc, cfg.Metadata, ca, "t.kubeconfig")
+		if err == nil || !strings.Contains(err.Error(), "The source's keeps running") {
+			t.Fatalf("want the availability refusal, got %v", err)
+		}
+		if err := sc.Get(ctx, client.ObjectKey{Namespace: cfg.Metadata.Namespace, Name: name}, &appsv1.Deployment{}); err != nil {
+			t.Errorf("the source's autoscaler was removed though the target's never ran: %v", err)
 		}
 	})
 

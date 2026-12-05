@@ -285,6 +285,9 @@ type autoscalerData struct {
 	ScaledPools []string
 	// Args are the autoscaler's arguments, from AutoscalerArgs.
 	Args []string
+	// MountPath, CPURequest, MemoryRequest, MemoryLimit: the Autoscaler*
+	// constants.
+	MountPath, CPURequest, MemoryRequest, MemoryLimit string
 }
 
 // AutoscalerArgs are the arguments of a cluster's Cluster Autoscaler. The
@@ -303,9 +306,19 @@ func AutoscalerArgs(namespace, cluster string) []string {
 	}
 }
 
-// AutoscalerKubeconfigPath is where the autoscaler mounts its workload
-// cluster's kubeconfig Secret (key value).
-const AutoscalerKubeconfigPath = "/etc/kubernetes/workload/value"
+// The autoscaler's kubeconfig mount and resources, which hydra-ci-guard pins:
+// a mount elsewhere could shadow the ServiceAccount's CA file, and unbounded
+// requests or no memory limit would crowd out the management cluster's
+// controllers.
+const (
+	// AutoscalerMountPath is where the workload kubeconfig Secret is mounted.
+	AutoscalerMountPath = "/etc/kubernetes/workload"
+	// AutoscalerKubeconfigPath is the kubeconfig in it (the Secret's key value).
+	AutoscalerKubeconfigPath = AutoscalerMountPath + "/value"
+	AutoscalerCPURequest     = "100m"
+	AutoscalerMemoryRequest  = "300Mi"
+	AutoscalerMemoryLimit    = "500Mi"
+)
 
 // ScaledPools are the MachineDeployments of c's autoscaled pools, the only
 // ones its Cluster Autoscaler may scale.
@@ -336,6 +349,7 @@ func renderAutoscaler(c *config.ClusterConfig) ([]byte, error) {
 	}
 	d.ScaledPools = ScaledPools(c)
 	d.Args = AutoscalerArgs(c.Metadata.Namespace, c.Metadata.Name)
+	d.MountPath, d.CPURequest, d.MemoryRequest, d.MemoryLimit = AutoscalerMountPath, AutoscalerCPURequest, AutoscalerMemoryRequest, AutoscalerMemoryLimit
 	if len(d.ScaledPools) == 0 {
 		return nil, errors.New("rendering the autoscaler for a cluster with no autoscaled pool")
 	}

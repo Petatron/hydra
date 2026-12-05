@@ -199,11 +199,22 @@ spec:
             c.image in {{ celList .AutoscalerImages }} &&
             !has(c.lifecycle) && !has(c.readinessProbe) && !has(c.startupProbe) &&
             (!has(c.livenessProbe) || (has(c.livenessProbe.httpGet) && !has(c.livenessProbe.httpGet.host))) &&
-            (!has(c.volumeMounts) || c.volumeMounts.all(m, m.name == variables.pod.volumes[0].name)) &&
+            has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
+            c.volumeMounts[0].name == variables.pod.volumes[0].name &&
+            c.volumeMounts[0].mountPath == '{{ .AutoscalerMountPath }}' &&
+            has(c.volumeMounts[0].readOnly) && c.volumeMounts[0].readOnly &&
+            !has(c.volumeMounts[0].subPath) && !has(c.volumeMounts[0].subPathExpr) &&
+            (!has(c.volumeMounts[0].mountPropagation) || c.volumeMounts[0].mountPropagation == 'None') &&
+            has(c.resources) && has(c.resources.requests) && has(c.resources.limits) &&
+            size(c.resources.requests) == 2 && size(c.resources.limits) == 1 &&
+            'cpu' in c.resources.requests && string(c.resources.requests['cpu']) == '{{ .AutoscalerCPURequest }}' &&
+            'memory' in c.resources.requests && string(c.resources.requests['memory']) == '{{ .AutoscalerMemoryRequest }}' &&
+            'memory' in c.resources.limits && string(c.resources.limits['memory']) == '{{ .AutoscalerMemoryLimit }}' &&
+            (!has(c.resources.claims) || size(c.resources.claims) == 0) &&
             (!has(c.command) || c.command == ['/cluster-autoscaler']) &&
             has(c.args) && c.args == {{ .AutoscalerArgs }} &&
             (!has(c.envFrom) || size(c.envFrom) == 0) &&
-            (!has(c.env) || c.env.all(e, !has(e.valueFrom))) &&
+            (!has(c.env) || size(c.env) == 0) &&
             (!has(c.volumeDevices) || size(c.volumeDevices) == 0) &&
             (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) &&
             has(c.securityContext) &&
@@ -215,7 +226,7 @@ spec:
               !(has(c.securityContext.privileged) && c.securityContext.privileged) &&
               (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) ||
                size(c.securityContext.capabilities.add) == 0))))
-      message: hydra CI may run only the Cluster Autoscaler as hydra renders it (a release hydra pins, its own ServiceAccount, one container, no volume but its cluster's kubeconfig Secret, non-root, and no priority class, node or placement beyond the control plane)
+      message: hydra CI may run only the Cluster Autoscaler as hydra renders it (a release hydra pins with hydra's arguments, its own ServiceAccount, one container, its cluster's kubeconfig Secret as the only volume at hydra's read-only mount, no environment, hydra's resources, non-root, and no priority class, node or placement beyond the control plane)
     # The Role holds what hydra renders and no more: reads of Cluster API
     # machine objects and Hydra machine templates, the scale of the
     # cluster's own MachineDeployments by name, and update on Machines,

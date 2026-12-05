@@ -116,16 +116,18 @@ spec:
 {{- range .Args }}
             - {{ q . }}
 {{- end }}
+          # The mount and resources are pinned by hydra-ci-guard (render's
+          # Autoscaler* constants).
           volumeMounts:
             - name: workload-kubeconfig
-              mountPath: /etc/kubernetes/workload
+              mountPath: {{ q .MountPath }}
               readOnly: true
           resources:
             requests:
-              cpu: 100m
-              memory: 300Mi
+              cpu: {{ .CPURequest }}
+              memory: {{ .MemoryRequest }}
             limits:
-              memory: 500Mi
+              memory: {{ .MemoryLimit }}
           ports:
             - name: metrics
               containerPort: 8085

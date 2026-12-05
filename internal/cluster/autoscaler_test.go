@@ -5,6 +5,10 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -214,5 +218,52 @@ func TestIsAutoscalerObject(t *testing.T) {
 		if got := IsAutoscalerObject(tc.o, "c"); got != tc.want {
 			t.Errorf("%s: got %v", describe(tc.o), got)
 		}
+	}
+}
+
+// The autoscaler counts as available only once its latest spec is observed
+// and every desired pod is updated and available.
+func TestWaitAutoscalerAvailable(t *testing.T) {
+	ctx := context.Background()
+	one := int32(1)
+	deploy := func(gen, observed int64, replicas, updated, available int32) *appsv1.Deployment {
+		d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "c-cluster-autoscaler", Generation: gen}}
+		d.Spec.Replicas = &one
+		d.Status = appsv1.DeploymentStatus{ObservedGeneration: observed, Replicas: replicas, UpdatedReplicas: updated, AvailableReplicas: available}
+		return d
+	}
+	for _, tc := range []struct {
+		name    string
+		d       *appsv1.Deployment
+		wantErr string
+	}{
+		{"available", deploy(2, 2, 1, 1, 1), ""},
+		{"crash-looping", deploy(2, 2, 1, 1, 0), "0 of 1 pods available"},
+		{"not yet observed", deploy(3, 2, 1, 1, 1), "not yet observed"},
+		{"old pod left", deploy(2, 2, 2, 1, 1), "1 old"},
+		{"missing", nil, "not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := fake.NewClientBuilder().WithScheme(scheme(t))
+			if tc.d != nil {
+				b = b.WithObjects(tc.d).WithStatusSubresource(tc.d)
+			}
+			m := &Manager{C: b.Build(), Out: &bytes.Buffer{}}
+			if tc.d != nil {
+				live := &appsv1.Deployment{}
+				_ = m.C.Get(ctx, client.ObjectKeyFromObject(tc.d), live)
+				live.Status = tc.d.Status
+				if err := m.C.Status().Update(ctx, live); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := m.WaitAutoscalerAvailable(ctx, "ns", "c", 30*time.Millisecond, 10*time.Millisecond)
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Fatal(err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Fatalf("want %q, got %v", tc.wantErr, err)
+			}
+		})
 	}
 }

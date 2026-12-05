@@ -226,11 +226,28 @@ func moveAutoscaler(ctx context.Context, out io.Writer, src *target, tc client.C
 	if err := tm.Apply(ctx, objs, cfg.Name, false); err != nil {
 		return fmt.Errorf("the cluster moved, but starting its Cluster Autoscaler there failed: %w. The source's keeps running; rerun pivot", err)
 	}
+	// Applied is not running: one stuck pulling its image or crashing would
+	// leave the cluster with no autoscaler once the source's is gone. Its
+	// pods, not the Lease, which the source's still holds.
+	_, _ = fmt.Fprintf(out, "waiting up to %s for the Cluster Autoscaler on the cluster itself to be available\n", autoscalerWaitTimeout)
+	if err := waitAutoscaler(ctx, tm, cfg.Namespace, cfg.Name); err != nil {
+		return fmt.Errorf("the cluster moved, and its Cluster Autoscaler was applied there, but %w. The source's keeps running; fix it (kubectl describe on the cluster itself) and rerun pivot", err)
+	}
 	if err := src.m.DeleteAutoscaler(ctx, cfg.Namespace, cfg.Name); err != nil {
 		return fmt.Errorf("the cluster's Cluster Autoscaler runs on the cluster itself now, but removing the %s's failed: %w. Until it is gone it may hold the leader Lease; rerun pivot", src.source, err)
 	}
 	_, _ = fmt.Fprintf(out, "cluster %s/%s runs its own Cluster Autoscaler now; removed the %s's\n", cfg.Namespace, cfg.Name, src.source)
 	return nil
+}
+
+// autoscalerWaitTimeout bounds how long pivot waits for the target's
+// autoscaler to be available before it removes the source's.
+const autoscalerWaitTimeout = 5 * time.Minute
+
+// waitAutoscaler waits for the cluster's autoscaler on m to be available; a
+// variable so tests need not run a deployment controller.
+var waitAutoscaler = func(ctx context.Context, m *cluster.Manager, namespace, name string) error {
+	return m.WaitAutoscalerAvailable(ctx, namespace, name, autoscalerWaitTimeout, 5*time.Second)
 }
 
 // autoscalerObjects are the rendered objects of the cluster's Cluster

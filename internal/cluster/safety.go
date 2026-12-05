@@ -11,7 +11,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -681,4 +683,50 @@ func (m *Manager) cniProxyExists(ctx context.Context, namespace, cluster string)
 		}
 	}
 	return false, nil
+}
+
+// WaitAutoscalerAvailable waits, up to timeout, until the cluster's Cluster
+// Autoscaler Deployment has rolled out, as `kubectl rollout status` reads
+// it: its latest spec observed, and every desired pod updated and
+// available. A pod that never pulls its image or keeps crashing is not
+// available, so a caller that removes another autoscaler only after this
+// never leaves the cluster with none.
+func (m *Manager) WaitAutoscalerAvailable(ctx context.Context, namespace, name string, timeout, poll time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	key := client.ObjectKey{Namespace: namespace, Name: config.AutoscalerName(name)}
+	for {
+		d := &appsv1.Deployment{}
+		why := ""
+		if err := m.C.Get(ctx, key, d); err != nil {
+			why = err.Error()
+		} else if why = deploymentNotRolledOut(d); why == "" {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the autoscaler Deployment %s did not become available within %s: %s", key, timeout, why)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(poll):
+		}
+	}
+}
+
+// deploymentNotRolledOut says why d has not rolled out ("" when it has).
+func deploymentNotRolledOut(d *appsv1.Deployment) string {
+	replicas := int32(1)
+	if d.Spec.Replicas != nil {
+		replicas = *d.Spec.Replicas
+	}
+	s := d.Status
+	switch {
+	case s.ObservedGeneration < d.Generation:
+		return "its update is not yet observed"
+	case s.UpdatedReplicas < replicas, s.Replicas > s.UpdatedReplicas:
+		return fmt.Sprintf("%d of %d pods updated, %d old", s.UpdatedReplicas, replicas, s.Replicas-s.UpdatedReplicas)
+	case s.AvailableReplicas < max(replicas, s.UpdatedReplicas):
+		return fmt.Sprintf("%d of %d pods available", s.AvailableReplicas, replicas)
+	}
+	return ""
 }

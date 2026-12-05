@@ -371,6 +371,12 @@ awk '/^      serviceAccountName:/ {print "      nodeSelector: {kubernetes.io/hos
 refused "a Deployment placed by node selector" "$work/bad-node.yaml"
 awk '{print} /^          args:$/ {print "            - \"--cloud-config=/etc/kubernetes/workload/value\""}' "$deploy" >"$work/bad-args.yaml"
 refused "a Deployment whose management side is the admin kubeconfig" "$work/bad-args.yaml"
+sed 's|mountPath: "/etc/kubernetes/workload"|mountPath: "/var/run/secrets/kubernetes.io/serviceaccount"|' "$deploy" >"$work/bad-mount.yaml"
+refused "a Deployment mounting the kubeconfig over the ServiceAccount's CA" "$work/bad-mount.yaml"
+awk '{print} /^          command:/ {print "          env: [{name: KUBERNETES_SERVICE_HOST, value: attacker.example}]"}' "$deploy" >"$work/bad-env.yaml"
+refused "a Deployment redirecting the API server address" "$work/bad-env.yaml"
+sed 's|memory: 500Mi|memory: 64Gi|' "$deploy" >"$work/bad-resources.yaml"
+refused "a Deployment with other resources" "$work/bad-resources.yaml"
 # rename FILE NAME: FILE with its object renamed (the first name: line).
 rename() { awk -v ca="  name: \"$ca\"" -v to="  name: \"$2\"" '!done && $0 == ca {print to; done = 1; next} {print}' "$1"; }
 rename "$deploy" other >"$work/bad-name.yaml"
@@ -431,8 +437,10 @@ kubectl -n default rollout status "deployment/$ca" --timeout=5m || fail "the pat
 
 echo "--- pending pods scale md-0 up"
 cpu=$(wlk get node -l node.cluster.x-k8s.io/pool=md-0 -o 'jsonpath={.items[0].status.allocatable.cpu}')
-want=$(( ${cpu%m} * 6 / 10 ))
-case $cpu in *m) want="${want}m" ;; esac
+# In millicores first: a whole-core 3 truncated to 1-core requests would fit
+# twice on a three-core node, and nothing would be pending.
+case $cpu in *m) mcpu=${cpu%m} ;; *) mcpu=$((cpu * 1000)) ;; esac
+want="$((mcpu * 6 / 10))m"
 cat >"$work/load.yaml" <<EOF
 apiVersion: apps/v1
 kind: Deployment

@@ -727,9 +727,11 @@ spec:
             - "--node-group-auto-discovery=clusterapi:namespace=demo,clusterName=demo"
             - "--skip-nodes-with-local-storage=true"
             - "--v=4"
+          # The mount and resources are pinned by hydra-ci-guard (render's
+          # Autoscaler* constants).
           volumeMounts:
             - name: workload-kubeconfig
-              mountPath: /etc/kubernetes/workload
+              mountPath: "/etc/kubernetes/workload"
               readOnly: true
           resources:
             requests:
