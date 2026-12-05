@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -89,6 +90,9 @@ any other way.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if machinePolicy {
+				if cmd.Flags().Changed("file") || cmd.Flags().Changed("output-dir") {
+					return errors.New("--machine-policy needs no hydra.yaml and prints to stdout: drop -f and -o")
+				}
 				_, err := cmd.OutOrStdout().Write(render.MachinePolicy())
 				return err
 			}

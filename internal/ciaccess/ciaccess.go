@@ -116,6 +116,10 @@ type data struct {
 	// AutoscalerImages are the only images an autoscaler may run: the
 	// releases this hydra pins.
 	AutoscalerImages []string
+	// AutoscalerArgs is a CEL list expression of the arguments an autoscaler
+	// must run with, render.AutoscalerArgs for the object's namespace and
+	// cluster.
+	AutoscalerArgs string
 	// Scalable is a CEL map literal: for each cluster in Autoscaled, the
 	// MachineDeployments its autoscaler may scale.
 	Scalable string
@@ -241,6 +245,9 @@ func build(in Input) (*data, error) {
 	if d.Scalable, err = celMap(scalable); err != nil {
 		return nil, err
 	}
+	if d.AutoscalerArgs, err = autoscalerArgs(); err != nil {
+		return nil, err
+	}
 	for ns, s := range secrets {
 		slices.Sort(s)
 		a := slices.Sorted(slices.Values(autoscalers[ns]))
@@ -256,12 +263,12 @@ func build(in Input) (*data, error) {
 	return d, nil
 }
 
-// checkAutoscalerPrefixes refuses a cluster whose autoscaler could scale
-// another cluster's pools. The guard admits an autoscaler Role whose scale
-// resourceNames start <cluster>-, the prefix every one of the cluster's
-// MachineDeployments has; that is only the cluster's own when no other
-// cluster in the namespace, the management cluster included, has a name
-// starting <cluster>- too.
+// checkAutoscalerPrefixes refuses a cluster hydra runs the autoscaler for
+// while another cluster in its namespace, the management cluster included,
+// has a name starting <cluster>-. The guard pins the autoscaler's scale
+// rights to its pools' exact MachineDeployment names, <cluster>-<pool>; with
+// such a neighbour one of those names could be the neighbour's (edge with
+// pool gpu-w, edge-gpu with pool w), so the autoscaler would scale it.
 func checkAutoscalerPrefixes(in Input, mg *config.ClusterConfig) error {
 	all := append([]*config.ClusterConfig{mg}, in.Clusters...)
 	for _, c := range in.Clusters {
@@ -270,7 +277,7 @@ func checkAutoscalerPrefixes(in Input, mg *config.ClusterConfig) error {
 		}
 		for _, o := range all {
 			if o.Metadata.Namespace == c.Metadata.Namespace && strings.HasPrefix(o.Metadata.Name, c.Metadata.Name+"-") {
-				return fmt.Errorf("cluster %s: hydra runs its Cluster Autoscaler, and the guard lets that scale MachineDeployments named %s-*, but cluster %s in the same namespace %s has names starting so too; rename one, or move it to another namespace", c.Metadata.Name, c.Metadata.Name, o.Metadata.Name, c.Metadata.Namespace)
+				return fmt.Errorf("cluster %s: hydra runs its Cluster Autoscaler, which may scale MachineDeployments named %s-<pool>, and cluster %s in the same namespace %s has a name starting so too, so one of its MachineDeployments could share such a name; rename one, or move it to another namespace", c.Metadata.Name, c.Metadata.Name, o.Metadata.Name, c.Metadata.Namespace)
 			}
 		}
 	}
@@ -386,6 +393,18 @@ func celMap(m map[string][]string) (string, error) {
 		entries = append(entries, key+": "+v)
 	}
 	return "{" + strings.Join(entries, ", ") + "}", nil
+}
+
+// autoscalerArgs is render.AutoscalerArgs as a CEL list expression, its
+// namespace and cluster read from the request and the object's label.
+func autoscalerArgs() (string, error) {
+	const ns, cl = "\x00ns\x00", "\x00cl\x00"
+	l, err := celList(render.AutoscalerArgs(ns, cl))
+	if err != nil {
+		return "", err
+	}
+	l = strings.ReplaceAll(l, ns, "' + request.namespace + '")
+	return strings.ReplaceAll(l, cl, "' + variables.cl + '"), nil
 }
 
 // autoscalerImages are the Cluster Autoscaler images this hydra pins.

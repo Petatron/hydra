@@ -166,6 +166,9 @@ spec:
     - expression: >-
         variables.pod == null || (
           (!has(object.spec.replicas) || object.spec.replicas <= 1) &&
+          (!has(object.spec.strategy) || !has(object.spec.strategy.rollingUpdate) ||
+           !has(object.spec.strategy.rollingUpdate.maxSurge) ||
+           string(object.spec.strategy.rollingUpdate.maxSurge) in ['0', '1', '0%', '25%', '100%']) &&
           !has(variables.pod.priorityClassName) && !has(variables.pod.priority) &&
           !has(variables.pod.preemptionPolicy) &&
           !has(variables.pod.nodeName) && !has(variables.pod.runtimeClassName) &&
@@ -198,6 +201,7 @@ spec:
             (!has(c.livenessProbe) || (has(c.livenessProbe.httpGet) && !has(c.livenessProbe.httpGet.host))) &&
             (!has(c.volumeMounts) || c.volumeMounts.all(m, m.name == variables.pod.volumes[0].name)) &&
             (!has(c.command) || c.command == ['/cluster-autoscaler']) &&
+            has(c.args) && c.args == {{ .AutoscalerArgs }} &&
             (!has(c.envFrom) || size(c.envFrom) == 0) &&
             (!has(c.env) || c.env.all(e, !has(e.valueFrom))) &&
             (!has(c.volumeDevices) || size(c.volumeDevices) == 0) &&
@@ -205,6 +209,7 @@ spec:
             has(c.securityContext) &&
             has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
             !(has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 0) &&
+            (!has(c.securityContext.runAsNonRoot) || c.securityContext.runAsNonRoot) &&
             !(has(c.securityContext.procMount) && c.securityContext.procMount != 'Default') &&
             !(has(c.securityContext.seccompProfile) && c.securityContext.seccompProfile.type == 'Unconfined') && (
               !(has(c.securityContext.privileged) && c.securityContext.privileged) &&

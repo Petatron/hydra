@@ -67,22 +67,41 @@ func TestPlanPruneAutoscaler(t *testing.T) {
 	}
 }
 
-func policyObjects(version string, actions ...any) []client.Object {
-	if len(actions) == 0 {
-		actions = []any{"Deny"}
+// policyObjects are the rendered machine policy and binding, as the API
+// server returns them (its defaults filled in), at version, with edit
+// applied to each.
+func policyObjects(version string, edit ...func(*unstructured.Unstructured)) []client.Object {
+	objs, err := Objects(render.MachinePolicy())
+	if err != nil {
+		panic(err)
 	}
-	out := make([]client.Object, 0, 2)
-	for _, gvk := range []schema.GroupVersionKind{vapGVK, vapBindingGVK} {
-		u := &unstructured.Unstructured{Object: map[string]any{}}
-		u.SetGroupVersionKind(gvk)
-		u.SetName(render.MachinePolicyName)
+	out := make([]client.Object, 0, len(objs))
+	for _, u := range objs {
 		u.SetAnnotations(map[string]string{render.MachinePolicyVersionKey: version})
-		if gvk == vapBindingGVK {
-			u.Object["spec"] = map[string]any{"policyName": render.MachinePolicyName, "validationActions": actions}
+		if u.GroupVersionKind() == vapGVK {
+			_ = unstructured.SetNestedField(u.Object, "Equivalent", "spec", "matchConstraints", "matchPolicy")
+			_ = unstructured.SetNestedMap(u.Object, map[string]any{}, "spec", "matchConstraints", "namespaceSelector")
+			rules, _, _ := unstructured.NestedSlice(u.Object, "spec", "matchConstraints", "resourceRules")
+			for _, r := range rules {
+				r.(map[string]any)["scope"] = "*"
+			}
+			_ = unstructured.SetNestedSlice(u.Object, rules, "spec", "matchConstraints", "resourceRules")
+		}
+		for _, e := range edit {
+			e(u)
 		}
 		out = append(out, u)
 	}
 	return out
+}
+
+// onKind applies f only to objects of kind gvk.
+func onKind(gvk schema.GroupVersionKind, f func(*unstructured.Unstructured)) func(*unstructured.Unstructured) {
+	return func(u *unstructured.Unstructured) {
+		if u.GroupVersionKind() == gvk {
+			f(u)
+		}
+	}
 }
 
 // apply runs an autoscaler only where the Machine policy fences it, at the
@@ -101,7 +120,21 @@ func TestCheckAutoscalerPolicy(t *testing.T) {
 		{"missing", nil, []*unstructured.Unstructured{ca}, "has no ValidatingAdmissionPolicy " + render.MachinePolicyName},
 		{"binding missing", policyObjects(render.MachinePolicyVersion)[:1], []*unstructured.Unstructured{ca}, "has no ValidatingAdmissionPolicyBinding"},
 		{"another version", policyObjects("0"), []*unstructured.Unstructured{ca}, `is version "0"`},
-		{"binding only warns", policyObjects(render.MachinePolicyVersion, "Warn", "Audit"), []*unstructured.Unstructured{ca}, "must bind " + render.MachinePolicyName + " with Deny"},
+		{"binding only warns", policyObjects(render.MachinePolicyVersion, onKind(vapBindingGVK, func(u *unstructured.Unstructured) {
+			_ = unstructured.SetNestedStringSlice(u.Object, []string{"Warn", "Audit"}, "spec", "validationActions")
+		})), []*unstructured.Unstructured{ca}, "without Deny"},
+		{"binding narrowed by a selector", policyObjects(render.MachinePolicyVersion, onKind(vapBindingGVK, func(u *unstructured.Unstructured) {
+			_ = unstructured.SetNestedStringMap(u.Object, map[string]string{"nothing": "matches"}, "spec", "matchResources", "objectSelector", "matchLabels")
+		})), []*unstructured.Unstructured{ca}, "matchResources differ"},
+		{"policy fails open", policyObjects(render.MachinePolicyVersion, onKind(vapGVK, func(u *unstructured.Unstructured) {
+			_ = unstructured.SetNestedField(u.Object, "Ignore", "spec", "failurePolicy")
+		})), []*unstructured.Unstructured{ca}, "failurePolicy Ignore"},
+		{"policy edited under the same version", policyObjects(render.MachinePolicyVersion, onKind(vapGVK, func(u *unstructured.Unstructured) {
+			_ = unstructured.SetNestedSlice(u.Object, []any{map[string]any{"expression": "true"}}, "spec", "validations")
+		})), []*unstructured.Unstructured{ca}, "validations differ"},
+		{"policy matching other resources", policyObjects(render.MachinePolicyVersion, onKind(vapGVK, func(u *unstructured.Unstructured) {
+			_ = unstructured.SetNestedSlice(u.Object, []any{map[string]any{"apiGroups": []any{"x"}, "apiVersions": []any{"*"}, "operations": []any{"UPDATE"}, "resources": []any{"y"}}}, "spec", "matchConstraints", "resourceRules")
+		})), []*unstructured.Unstructured{ca}, "matchConstraints differ"},
 		{"present", policyObjects(render.MachinePolicyVersion), []*unstructured.Unstructured{ca}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -146,6 +179,25 @@ func TestDeleteAutoscaler(t *testing.T) {
 		if ok, err := m.exists(ctx, k.GroupVersionKind(), "ns", k.GetName()); err != nil || !ok {
 			t.Errorf("%s was deleted (%v)", describe(k), err)
 		}
+	}
+}
+
+// Labelled, which delete shows before it asks, lists of the autoscaler's
+// kinds only what delete removes.
+func TestLabelledListsOnlyTheAutoscaler(t *testing.T) {
+	ctx := context.Background()
+	objs := []client.Object{
+		labelled(deployGVK, "c-cluster-autoscaler", "c"),
+		labelled(deployGVK, "mine-by-hand", "c"),
+		labelled(roleGVK, "c-cluster-autoscaler-x", "c"),
+	}
+	m := &Manager{C: fake.NewClientBuilder().WithScheme(scheme(t)).WithObjects(objs...).Build(), Out: &bytes.Buffer{}}
+	got, err := m.Labelled(ctx, "ns", "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !strings.Contains(got[0], "c-cluster-autoscaler") {
+		t.Errorf("Labelled = %v, want only the autoscaler Deployment", got)
 	}
 }
 

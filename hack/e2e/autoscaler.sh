@@ -5,18 +5,21 @@
 #   1. a kind management cluster gets Cluster API, the Docker provider (CAPD)
 #      and Cluster API Add-on Provider Helm at hydra's pinned versions, the
 #      autoscaler Machine policy (`hydra cluster render --machine-policy`) and
-#      the CI deploy's access (`hydra ci render`);
+#      the CI deploy's access (`hydra ci render`); apply's own policy check
+#      passes it as the API server returns it, and refuses a binding that only
+#      warns or is narrowed to nothing;
 #   2. CAPD builds a workload cluster with two pools named as hydra names
 #      them, <cluster>-md-0 and <cluster>-pin, and hydra's Cilium proxy makes
 #      its nodes Ready;
-#   3. adding scaleDown: false's label and annotation to the running pin pool
-#      reaches its Machines in place, with no rollout;
-#   4. as the CI identity, the autoscaler objects hydra renders are applied,
+#   3. as the CI identity, the autoscaler objects hydra renders are applied,
 #      and every object of those kinds that is not exactly that is refused;
-#   5. hydra's autoscaler waits on the workload cluster's leader Lease while
+#   4. hydra's autoscaler waits on the workload cluster's leader Lease while
 #      another holds it, and takes over once that one is gone;
-#   6. pending pods scale md-0 up, and once they are gone the autoscaler
-#      scales it down again, while the pin pool keeps its idle extra node;
+#   5. pin turns scaleDown: false (its annotations only) while the autoscaler
+#      runs; pending pods scale md-0 up, and once they are gone the
+#      autoscaler scales it down again, while pin keeps its idle extra node
+#      without the Machine label;
+#   6. the label then reaches pin's running Machines in place, no rollout;
 #   7. as the autoscaler's identity, the Machine policy admits the delete mark
 #      on md-0 and refuses it on pin and the control plane, and any other
 #      change;
@@ -193,6 +196,7 @@ docs "\n  name: \"$wl-md-0\"\n" | grep -q 'cluster-api-autoscaler-node-group-max
 docs "\n  name: \"$wl-pin\"\n" >"$work/pin-render.yaml"
 grep -q 'autoscaling-options-scaledownutilizationthreshold: "0"' "$work/pin-render.yaml" || fail "render did not exempt pin from scale-down"
 grep -q 'hydra.io/scale-down: "false"' "$work/pin-render.yaml" || fail "render did not label pin's Machines"
+grep -q 'autoscaling-options-scaledownunneededtime: "87600h"' "$work/pin-render.yaml" || fail "render did not hold pin's nodes with the unneeded time"
 
 echo "--- the pools, named as hydra names them"
 # pool NAME: a MachineDeployment with no replicas (Cluster API starts it at
@@ -280,7 +284,7 @@ kubectl apply --server-side --field-manager=hydra-e2e -f "$work/cni.yaml" >/dev/
 kubectl --kubeconfig "$work/wl.kubeconfig" wait nodes --all --for=condition=Ready --timeout=10m || fail "the nodes did not go Ready"
 wlk get nodes -L node.cluster.x-k8s.io/pool
 
-echo "--- scaleDown: false on the running pin pool reaches its Machines in place"
+echo "--- pin runs two nodes, the second idle"
 kubectl scale machinedeployment "$wl-pin" --replicas=2 >/dev/null
 i=0
 until [ "$(nodes_in pin)" = 2 ] && kubectl --kubeconfig "$work/wl.kubeconfig" wait nodes -l node.cluster.x-k8s.io/pool=pin --for=condition=Ready --timeout=10s >/dev/null 2>&1; do
@@ -289,23 +293,26 @@ until [ "$(nodes_in pin)" = 2 ] && kubectl --kubeconfig "$work/wl.kubeconfig" wa
   sleep 10
 done
 ms_before=$(kubectl get machinesets -l "cluster.x-k8s.io/deployment-name=$wl-pin" -o name | sort)
-kubectl annotate machinedeployment "$wl-pin" cluster.x-k8s.io/autoscaling-options-scaledownutilizationthreshold=0 >/dev/null
-kubectl patch machinedeployment "$wl-pin" --type merge -p '{"spec":{"template":{"metadata":{"labels":{"hydra.io/scale-down":"false"}}}}}' >/dev/null
-i=0
-until [ "$(kubectl get machines -l "cluster.x-k8s.io/deployment-name=$wl-pin,hydra.io/scale-down=false" --no-headers 2>/dev/null | wc -l | tr -d ' ')" = 2 ]; do
-  i=$((i + 1))
-  [ "$i" -lt 30 ] || fail "the hydra.io/scale-down label did not reach pin's Machines"
-  sleep 5
-done
-[ "$(kubectl get machinesets -l "cluster.x-k8s.io/deployment-name=$wl-pin" -o name | sort)" = "$ms_before" ] || fail "adding the label rolled pin out: MachineSets were $ms_before, now $(kubectl get machinesets -l "cluster.x-k8s.io/deployment-name=$wl-pin" -o name)"
-[ "$(machines_in pin)" = 2 ] || fail "pin no longer has its two Machines"
-echo "    label on both Machines, same MachineSet, no new Machine"
 
 echo "--- the Machine policy and the CI deploy's access"
 "$hydra" cluster render --machine-policy | kubectl apply -f - >/dev/null
 "$hydra" ci render --management "$work/mgmt-hydra.yaml" -f "$work/hydra.yaml" >"$work/access.yaml"
 kubectl apply -f "$work/access.yaml" >/dev/null
 # The API server takes a moment to enforce a new policy.
+sleep 10
+# apply's own check, against this API server and its defaults: the policy
+# as rendered passes; a binding that only warns, or narrowed to nothing,
+# does not.
+policycheck() { (cd "$root" && go run ./hack/e2e/policycheck "$KUBECONFIG" "$work/hydra.yaml"); }
+policycheck >"$work/out" 2>&1 || fail "apply's machine policy check refused the policy as rendered: $(cat "$work/out")"
+policy=$("$hydra" cluster render --machine-policy | awk '/^  name:/ {print $2; exit}')
+kubectl patch validatingadmissionpolicybinding "$policy" --type merge -p '{"spec":{"validationActions":["Warn"]}}' >/dev/null
+policycheck >"$work/out" 2>&1 && fail "apply's check passed a binding that only warns"
+kubectl patch validatingadmissionpolicybinding "$policy" --type merge -p '{"spec":{"validationActions":["Deny"],"matchResources":{"objectSelector":{"matchLabels":{"nothing":"matches"}}}}}' >/dev/null
+policycheck >"$work/out" 2>&1 && fail "apply's check passed a binding narrowed to nothing"
+"$hydra" cluster render --machine-policy | kubectl replace -f - >/dev/null
+policycheck >"$work/out" 2>&1 || fail "apply's check refused the restored policy: $(cat "$work/out")"
+echo "    apply's policy check: passes as rendered; refuses Warn and a narrowed binding"
 sleep 10
 
 # as_ci ARGS: kubectl as the CI identity.
@@ -362,6 +369,8 @@ awk '/^      serviceAccountName:/ {print "      priorityClassName: system-node-c
 refused "a Deployment with a priority class" "$work/bad-priority.yaml"
 awk '/^      serviceAccountName:/ {print "      nodeSelector: {kubernetes.io/hostname: elsewhere}"} {print}' "$deploy" >"$work/bad-node.yaml"
 refused "a Deployment placed by node selector" "$work/bad-node.yaml"
+awk '{print} /^          args:$/ {print "            - \"--cloud-config=/etc/kubernetes/workload/value\""}' "$deploy" >"$work/bad-args.yaml"
+refused "a Deployment whose management side is the admin kubeconfig" "$work/bad-args.yaml"
 # rename FILE NAME: FILE with its object renamed (the first name: line).
 rename() { awk -v ca="  name: \"$ca\"" -v to="  name: \"$2\"" '!done && $0 == ca {print to; done = 1; next} {print}' "$1"; }
 rename "$deploy" other >"$work/bad-name.yaml"
@@ -402,6 +411,16 @@ until holder | grep -q "$ca"; do
   sleep 5
 done
 echo "    hydra's autoscaler leads: $(holder)"
+
+echo "--- pin turns scaleDown: false while the autoscaler runs; its annotations hold before any label"
+# hydra's three annotations alone, as the autoscaler sees them on its next
+# scan; the Machine label comes after md-0's scale-down, so that whole run
+# shows pin keeps its idle node without it (Cluster Autoscaler >=1.35 would
+# remove an empty node at threshold 0 alone).
+kubectl annotate machinedeployment "$wl-pin" \
+  cluster.x-k8s.io/autoscaling-options-scaledownutilizationthreshold=0 \
+  cluster.x-k8s.io/autoscaling-options-scaledownunneededtime=87600h \
+  cluster.x-k8s.io/autoscaling-options-scaledownunreadytime=87600h >/dev/null
 
 # Faster scale-down for the test only: an admin edit hydra's next apply would
 # revert. The Deployment restarts and takes the Lease again.
@@ -454,7 +473,19 @@ echo "    md-0 back to 1"
 # md-0's scale-down, pin's idle node must still be there.
 sleep 120
 [ "$(md_replicas pin)" = 2 ] && [ "$(machines_in pin)" = 2 ] || fail "pin lost its idle node (replicas $(md_replicas pin), machines $(machines_in pin))"
-echo "    pin still has 2"
+echo "    pin still has 2, with no hydra.io/scale-down label on its Machines"
+
+echo "--- the label reaches pin's running Machines in place"
+kubectl patch machinedeployment "$wl-pin" --type merge -p '{"spec":{"template":{"metadata":{"labels":{"hydra.io/scale-down":"false"}}}}}' >/dev/null
+i=0
+until [ "$(kubectl get machines -l "cluster.x-k8s.io/deployment-name=$wl-pin,hydra.io/scale-down=false" --no-headers 2>/dev/null | wc -l | tr -d ' ')" = 2 ]; do
+  i=$((i + 1))
+  [ "$i" -lt 30 ] || fail "the hydra.io/scale-down label did not reach pin's Machines"
+  sleep 5
+done
+[ "$(kubectl get machinesets -l "cluster.x-k8s.io/deployment-name=$wl-pin" -o name | sort)" = "$ms_before" ] || fail "adding the label rolled pin out: MachineSets were $ms_before, now $(kubectl get machinesets -l "cluster.x-k8s.io/deployment-name=$wl-pin" -o name)"
+[ "$(machines_in pin)" = 2 ] || fail "pin no longer has its two Machines"
+echo "    label on both Machines, same MachineSet, no new Machine"
 
 echo "--- as the autoscaler: the Machine policy admits only the delete mark, and never on pin or the control plane"
 # update AS MACHINE FILTER: an update (the verb the autoscaler uses

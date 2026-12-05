@@ -951,6 +951,10 @@ func (m *Manager) Labelled(ctx context.Context, namespace, name string) ([]strin
 			return nil, err
 		}
 		for i := range items {
+			// Of the autoscaler's kinds delete removes only the autoscaler.
+			if slices.Contains(autoscalerKinds, gvk) && !IsAutoscalerObject(&items[i], name) {
+				continue
+			}
 			out = append(out, describe(&items[i]))
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -45,6 +46,7 @@ var (
 // The kinds of the cluster's Cluster Autoscaler objects.
 const (
 	appsGroup          = "apps"
+	specKey            = "spec"
 	kindDeployment     = "Deployment"
 	kindRoleBinding    = "RoleBinding"
 	kindRole           = "Role"
@@ -148,17 +150,113 @@ func (m *Manager) CheckAutoscalerPolicy(ctx context.Context, objs []*unstructure
 			if v := o.GetAnnotations()[render.MachinePolicyVersionKey]; v != render.MachinePolicyVersion {
 				return fmt.Errorf("the management cluster's %s %s is version %q, and this hydra needs %q: %s", gvk.Kind, render.MachinePolicyName, v, render.MachinePolicyVersion, fix)
 			}
+			// The annotation is a claim; the spec is what fences. An edit
+			// that keeps the annotation must not pass.
+			if why := policyDiffers(o); why != "" {
+				return fmt.Errorf("the management cluster's %s %s is not the one this hydra renders (%s): %s", gvk.Kind, render.MachinePolicyName, why, fix)
+			}
 			continue
 		}
-		// A binding that only warns or audits, or binds another policy,
-		// fences nothing.
-		policy, _, _ := unstructured.NestedString(o.Object, "spec", "policyName")
-		actions, _, _ := unstructured.NestedStringSlice(o.Object, "spec", "validationActions")
-		if policy != render.MachinePolicyName || !slices.Contains(actions, "Deny") {
-			return fmt.Errorf("the management cluster's %s %s binds policy %q with actions %v, and must bind %s with Deny: %s", gvk.Kind, render.MachinePolicyName, policy, actions, render.MachinePolicyName, fix)
+		if why := bindingDiffers(o); why != "" {
+			return fmt.Errorf("the management cluster's %s %s does not enforce the policy (%s): %s", gvk.Kind, render.MachinePolicyName, why, fix)
 		}
 	}
 	return nil
+}
+
+// policyDiffers says how the live machine policy differs from the one
+// render makes, in what decides its effect ("" when it does not): what it
+// checks, whom and what it matches, and that it fails closed. The API
+// server's defaults (a rule's scope, empty selectors, matchPolicy
+// Equivalent, failurePolicy Fail) are allowed.
+func policyDiffers(live *unstructured.Unstructured) string {
+	want, err := renderedPolicy(vapGVK)
+	if err != nil {
+		return err.Error()
+	}
+	if fp, ok, _ := unstructured.NestedString(live.Object, specKey, "failurePolicy"); ok && fp != "Fail" {
+		return "failurePolicy " + fp
+	}
+	for _, f := range [][]string{{specKey, "validations"}, {specKey, "matchConditions"}, {specKey, "variables"}, {specKey, "paramKind"}, {specKey, "auditAnnotations"}} {
+		w, _, _ := unstructured.NestedFieldNoCopy(want.Object, f...)
+		l, _, _ := unstructured.NestedFieldNoCopy(live.Object, f...)
+		if !reflect.DeepEqual(w, l) {
+			return strings.Join(f[1:], ".") + " differ"
+		}
+	}
+	return matchDiffers(live, []string{specKey, "matchConstraints"}, want)
+}
+
+// bindingDiffers says why the live binding does not enforce the machine
+// policy everywhere ("" when it does): another policy, no Deny, a
+// parameter, or matchResources narrowing it.
+func bindingDiffers(live *unstructured.Unstructured) string {
+	policy, _, _ := unstructured.NestedString(live.Object, specKey, "policyName")
+	actions, _, _ := unstructured.NestedStringSlice(live.Object, specKey, "validationActions")
+	switch {
+	case policy != render.MachinePolicyName:
+		return fmt.Sprintf("it binds policy %q", policy)
+	case !slices.Contains(actions, "Deny"):
+		return fmt.Sprintf("its actions are %v, without Deny", actions)
+	}
+	if _, ok, _ := unstructured.NestedFieldNoCopy(live.Object, specKey, "paramRef"); ok {
+		return "it sets paramRef"
+	}
+	want, err := renderedPolicy(vapBindingGVK)
+	if err != nil {
+		return err.Error()
+	}
+	return matchDiffers(live, []string{specKey, "matchResources"}, want)
+}
+
+// matchDiffers compares a match block at path, live against want, allowing
+// only the API server's defaults: empty namespace and object selectors,
+// matchPolicy Equivalent, and scope "*" on each rule.
+func matchDiffers(live *unstructured.Unstructured, path []string, want *unstructured.Unstructured) string {
+	norm := func(o *unstructured.Unstructured) map[string]any {
+		m, _, _ := unstructured.NestedMap(o.Object, path...)
+		if m == nil {
+			m = map[string]any{}
+		}
+		for _, sel := range []string{"namespaceSelector", "objectSelector"} {
+			if v, ok := m[sel].(map[string]any); ok && len(v) == 0 {
+				delete(m, sel)
+			}
+		}
+		if m["matchPolicy"] == "Equivalent" {
+			delete(m, "matchPolicy")
+		}
+		for _, key := range []string{"resourceRules", "excludeResourceRules"} {
+			rules, _ := m[key].([]any)
+			for _, r := range rules {
+				if rule, ok := r.(map[string]any); ok && rule["scope"] == "*" {
+					delete(rule, "scope")
+				}
+			}
+			if len(rules) == 0 {
+				delete(m, key)
+			}
+		}
+		return m
+	}
+	if !reflect.DeepEqual(norm(want), norm(live)) {
+		return strings.Join(path[1:], ".") + " differ"
+	}
+	return ""
+}
+
+// renderedPolicy is the object of kind gvk in render.MachinePolicy().
+func renderedPolicy(gvk schema.GroupVersionKind) (*unstructured.Unstructured, error) {
+	objs, err := Objects(render.MachinePolicy())
+	if err != nil {
+		return nil, fmt.Errorf("parsing the rendered machine policy: %w", err)
+	}
+	for _, o := range objs {
+		if o.GroupVersionKind() == gvk {
+			return o, nil
+		}
+	}
+	return nil, fmt.Errorf("the rendered machine policy has no %s", gvk.Kind)
 }
 
 // IsAutoscalerObject reports whether o is one of cluster's Cluster
@@ -359,8 +457,8 @@ func (m *Manager) State(ctx context.Context, namespace, name string) (ClusterSta
 	if c := condition(cl, "ControlPlaneInitialized"); c != nil && c["status"] == ConditionTrue {
 		st.ControlPlaneInitialized = true
 	}
-	host, _, _ := unstructured.NestedString(cl.Object, "spec", "controlPlaneEndpoint", "host")
-	port, _, _ := unstructured.NestedInt64(cl.Object, "spec", "controlPlaneEndpoint", "port")
+	host, _, _ := unstructured.NestedString(cl.Object, specKey, "controlPlaneEndpoint", "host")
+	port, _, _ := unstructured.NestedInt64(cl.Object, specKey, "controlPlaneEndpoint", "port")
 	if host != "" {
 		st.Endpoint = net.JoinHostPort(host, strconv.FormatInt(port, 10))
 	}
@@ -577,7 +675,7 @@ func (m *Manager) cniProxyExists(ctx context.Context, namespace, cluster string)
 		return false, fmt.Errorf("listing HelmChartProxies: %w", err)
 	}
 	for i := range list.Items {
-		sel, _, _ := unstructured.NestedStringMap(list.Items[i].Object, "spec", "clusterSelector", "matchLabels")
+		sel, _, _ := unstructured.NestedStringMap(list.Items[i].Object, specKey, "clusterSelector", "matchLabels")
 		if sel[render.CNILabelKey] == cluster {
 			return true, nil
 		}

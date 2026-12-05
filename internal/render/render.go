@@ -283,10 +283,30 @@ type autoscalerData struct {
 	// the autoscaler only for a cluster with an autoscaled pool, and an
 	// empty resourceNames would grant every MachineDeployment's scale.
 	ScaledPools []string
+	// Args are the autoscaler's arguments, from AutoscalerArgs.
+	Args []string
 }
 
-// renderAutoscaler returns the cluster's Cluster Autoscaler objects for the
-// management cluster (PET-110).
+// AutoscalerArgs are the arguments of a cluster's Cluster Autoscaler. The
+// management side must stay the pod's own ServiceAccount, which the machine
+// policy fences: --cloud-config, or dropping the authoritative flag, would
+// point it at the workload cluster's admin kubeconfig, the same server
+// after a pivot. hydra-ci-guard therefore admits exactly these.
+func AutoscalerArgs(namespace, cluster string) []string {
+	return []string{
+		"--cloud-provider=clusterapi",
+		"--kubeconfig=" + AutoscalerKubeconfigPath,
+		"--clusterapi-cloud-config-authoritative",
+		"--node-group-auto-discovery=clusterapi:namespace=" + namespace + ",clusterName=" + cluster,
+		"--skip-nodes-with-local-storage=true",
+		"--v=4",
+	}
+}
+
+// AutoscalerKubeconfigPath is where the autoscaler mounts its workload
+// cluster's kubeconfig Secret (key value).
+const AutoscalerKubeconfigPath = "/etc/kubernetes/workload/value"
+
 // ScaledPools are the MachineDeployments of c's autoscaled pools, the only
 // ones its Cluster Autoscaler may scale.
 func ScaledPools(c *config.ClusterConfig) []string {
@@ -298,6 +318,8 @@ func ScaledPools(c *config.ClusterConfig) []string {
 	return names
 }
 
+// renderAutoscaler returns the cluster's Cluster Autoscaler objects for the
+// management cluster (PET-110).
 func renderAutoscaler(c *config.ClusterConfig) ([]byte, error) {
 	image, ok := addons.ClusterAutoscalerImage(c.Spec.KubernetesMinor())
 	if !ok {
@@ -313,6 +335,7 @@ func renderAutoscaler(c *config.ClusterConfig) ([]byte, error) {
 		MachinePolicy:    MachinePolicyName,
 	}
 	d.ScaledPools = ScaledPools(c)
+	d.Args = AutoscalerArgs(c.Metadata.Namespace, c.Metadata.Name)
 	if len(d.ScaledPools) == 0 {
 		return nil, errors.New("rendering the autoscaler for a cluster with no autoscaled pool")
 	}

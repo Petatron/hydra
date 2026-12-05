@@ -568,7 +568,7 @@ func (u *Upgrader) finish(start time.Time) {
 	switch s := &u.Config.Spec; {
 	case s.RunsAutoscaler():
 		image, _ := addons.ClusterAutoscalerImage(u.Target.MinorString())
-		u.logf("hydra's Cluster Autoscaler still runs the previous minor's release: applying hydra.yaml with the new kubernetesVersion moves it to %s", image)
+		u.logf("hydra's Cluster Autoscaler runs the release pinned for the minor hydra.yaml was last applied at: after a minor upgrade, applying hydra.yaml with the new kubernetesVersion moves it to %s", image)
 	case len(s.AutoscaledPools()) > 0:
 		u.logf("autoscaled pools: run a Cluster Autoscaler %s.x release to match", u.Target.MinorString())
 	}

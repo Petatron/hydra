@@ -291,12 +291,13 @@ type AutoscalingSpec struct {
 	Max int32 `json:"max"`
 	// ScaleDown: false keeps Cluster Autoscaler from removing the pool's
 	// nodes; it still adds them, up to Max. Default true. render sets the
-	// pool's scale-down utilization threshold to "0", so no node there ever
-	// counts as underutilized, and labels its Machines hydra.io/scale-down:
+	// pool's scale-down utilization threshold to "0" and its unneeded and
+	// unready times to ten years, so no node there, an empty one included,
+	// becomes a candidate; and labels its Machines hydra.io/scale-down:
 	// "false", on which the management cluster's admission policy refuses the
-	// autoscaler's delete mark. A node with nothing requested at all would
-	// still count; the policy is what holds then. Neither stops a drain:
-	// Cluster Autoscaler evicts before it marks.
+	// autoscaler's delete mark. The annotations are what stop a drain:
+	// Cluster Autoscaler evicts before it marks, so the policy alone would
+	// leave a drained node in place.
 	ScaleDown *bool `json:"scaleDown,omitempty"`
 }
 

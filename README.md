@@ -367,8 +367,11 @@ spec:
 ```
 
 - **`scaleDown: false`** keeps a pool from shrinking: its MachineDeployment carries a
-  scale-down utilization threshold of 0, and its Machines a `hydra.io/scale-down: "false"` label,
-  so the admission policy below refuses to mark one for deletion even if the threshold were lost.
+  scale-down utilization threshold of 0 and unneeded and unready times of ten years, so no node
+  there, an empty one included, becomes a candidate; its Machines carry a
+  `hydra.io/scale-down: "false"` label, on which the admission policy below refuses the delete
+  mark. The annotations do the work: Cluster Autoscaler drains a node before it marks it, so the
+  policy alone would leave a drained node in place.
 - **The machine policy.** The autoscaler marks the Machine it removes with an annotation, which
   needs `update` on Machines, and RBAC cannot narrow that. A ValidatingAdmissionPolicy,
   `hydra-cluster-autoscaler-machines`, lets an autoscaler ServiceAccount change nothing on a
@@ -569,12 +572,14 @@ Each piece is derived from the files:
 - **Addon proxies:** CI may create, change or delete only a proxy that selects its own cluster.
 - **Cluster Autoscalers:** for each cluster with an autoscaled pool and `autoscaler: hydra`, CI may
   create, change or delete only `<name>-cluster-autoscaler`'s Deployment, ServiceAccount, Role and
-  RoleBinding, and the policy pins their shape: the official image, the cluster's own kubeconfig
-  Secret as the only volume, no host access, and a Role that reads Cluster API objects and scales
-  only that cluster's autoscaled pools, by name. CI may list those four kinds in every namespace
-  it deploys to, so `plan` and prune can find an autoscaler hydra.yaml no longer renders. Removing
-  one (switching a cluster to `external`, or dropping its last autoscaled pool) is not a write CI
-  may make: run that `apply` with an administrator's kubeconfig.
+  RoleBinding, and the policy pins their shape: a pinned image with exactly hydra's arguments, the
+  cluster's own kubeconfig Secret as the only volume, no host access, and a Role that reads
+  Cluster API objects and scales only that cluster's autoscaled pools, by name. CI may list those
+  four kinds in every namespace it deploys to, so `plan` and prune can find an autoscaler
+  hydra.yaml no longer renders. CI may delete an autoscaler while the access it runs with still
+  lists the cluster: a PR that switches a cluster to `external` (or drops its last autoscaled
+  pool) prunes it on merge, if the access file is re-rendered and applied after that. Once it no
+  longer lists the cluster, removing a leftover autoscaler takes an administrator's `apply`.
 
 It contacts nothing, and the same files give the same output. A repository can commit the file and
 check it against a fresh render. `render` refuses:
@@ -585,9 +590,10 @@ check it against a fresh render. `render` refuses:
 - a `-f` file for the management cluster that differs from the `--management` file;
 - a cluster in the management cluster's namespace while the management cluster is left out of
   `-f`, since that would grant write rights beside it without planning it;
-- a management cluster with no endpoint.
-- a cluster whose name starts with another same-namespace cluster's `<name>-` while either
-  runs hydra's autoscaler, since the autoscaler's names could then not tell the two apart.
+- a management cluster with no endpoint;
+- a cluster that runs hydra's autoscaler while another cluster in its namespace has a name
+  starting `<name>-`: their MachineDeployment names could collide (`edge` with pool `gpu-w`,
+  `edge-gpu` with pool `w`).
 
 ```bash
 hydra ci init --management clusters/mgmt/hydra.yaml \

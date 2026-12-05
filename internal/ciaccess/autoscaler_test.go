@@ -77,6 +77,9 @@ func TestRenderAutoscalerAccess(t *testing.T) {
       expression: "{'team-a/wl1': ['wl1-w']}"`) {
 		t.Error("the guard must pin wl1's scale rights to its autoscaled pool wl1-w, by name")
 	}
+	if !strings.Contains(string(out), "c.args == ['--cloud-provider=clusterapi', '--kubeconfig=/etc/kubernetes/workload/value', '--clusterapi-cloud-config-authoritative', '--node-group-auto-discovery=clusterapi:namespace=' + request.namespace + ',clusterName=' + variables.cl + '',") {
+		t.Error("the guard must admit exactly render.AutoscalerArgs, so no --cloud-config points the management side at the admin kubeconfig")
+	}
 	if !strings.Contains(string(out), "c.image in ['"+addons.ClusterAutoscalerRepository+":v1.35.2']") {
 		t.Error("the guard must admit only the pinned autoscaler images")
 	}
@@ -105,8 +108,8 @@ func TestRenderPlansTheManagementAutoscaler(t *testing.T) {
 	}
 }
 
-// The guard pins an autoscaler's scale rights to names starting
-// <cluster>-, which must be no other cluster's in the namespace.
+// Two clusters whose MachineDeployment names could collide are refused:
+// the guard pins scale rights by exact name.
 func TestRenderRefusesAnAutoscalerPrefixShared(t *testing.T) {
 	mg := mustParse(t, mgmtDoc)
 	for _, tc := range []struct {
@@ -120,7 +123,7 @@ func TestRenderRefusesAnAutoscalerPrefixShared(t *testing.T) {
 		if tc.name == "the management cluster" {
 			in.Management = tc.clusters[0]
 		}
-		if _, err := Render(in); err == nil || !strings.Contains(err.Error(), "has names starting so too") {
+		if _, err := Render(in); err == nil || !strings.Contains(err.Error(), "could share such a name") {
 			t.Errorf("%s: got %v", tc.name, err)
 		}
 	}

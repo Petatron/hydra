@@ -462,9 +462,16 @@ metadata:
     cluster.x-k8s.io/cluster-api-autoscaler-node-group-max-size: "3"
     # Lets Cluster Autoscaler match pods to this pool while it is at zero.
     capacity.cluster-autoscaler.kubernetes.io/labels: "hydra.io/pool=system"
-    # scaleDown: false. No node here ever counts as underutilized, so Cluster
-    # Autoscaler never picks one to remove.
+    # scaleDown: false. A node above 0 utilization is never underutilized,
+    # and every node here, an empty one included (Cluster Autoscaler >=1.35
+    # removes a node at or below the threshold, so 0 alone lets an empty one
+    # go), must stay unneeded or unready for ten years before it is a
+    # candidate. That holds from the autoscaler's next scan, before the
+    # Machines' hydra.io/scale-down label arrives; the label's admission
+    # policy is the fence behind it.
     cluster.x-k8s.io/autoscaling-options-scaledownutilizationthreshold: "0"
+    cluster.x-k8s.io/autoscaling-options-scaledownunneededtime: "87600h"
+    cluster.x-k8s.io/autoscaling-options-scaledownunreadytime: "87600h"
 spec:
   clusterName: "demo"
   # No replicas: Cluster Autoscaler owns the count, and Cluster API starts the
@@ -707,21 +714,19 @@ spec:
         - name: cluster-autoscaler
           image: "registry.k8s.io/autoscaling/cluster-autoscaler:v1.35.2"
           command: ["/cluster-autoscaler"]
+          # render.AutoscalerArgs, which hydra-ci-guard pins exactly:
+          # --kubeconfig is the workload cluster, and with the cloud config
+          # authoritative and no --cloud-config the management side is this
+          # pod's own ServiceAccount. Discovery selects demo's pools
+          # (a filter; the Role is the boundary). A pod with a disk-backed
+          # emptyDir or a hostPath makes its node unremovable.
           args:
-            - --cloud-provider=clusterapi
-            # The workload cluster. With the cloud config authoritative and
-            # no --cloud-config, the management side is this pod's own
-            # ServiceAccount (in-cluster).
-            - --kubeconfig=/etc/kubernetes/workload/value
-            - --clusterapi-cloud-config-authoritative
-            # Selects demo's pools; the namespace also scopes what the
-            # autoscaler watches here. A filter, not a boundary: the Role
-            # above is the boundary.
-            - --node-group-auto-discovery=clusterapi:namespace=demo,clusterName=demo
-            # A pod with a disk-backed emptyDir or a hostPath keeps its node
-            # makes its node unremovable (the default, pinned).
-            - --skip-nodes-with-local-storage=true
-            - --v=4
+            - "--cloud-provider=clusterapi"
+            - "--kubeconfig=/etc/kubernetes/workload/value"
+            - "--clusterapi-cloud-config-authoritative"
+            - "--node-group-auto-discovery=clusterapi:namespace=demo,clusterName=demo"
+            - "--skip-nodes-with-local-storage=true"
+            - "--v=4"
           volumeMounts:
             - name: workload-kubeconfig
               mountPath: /etc/kubernetes/workload

@@ -106,21 +106,16 @@ spec:
         - name: cluster-autoscaler
           image: {{ q .AutoscalerImage }}
           command: ["/cluster-autoscaler"]
+          # render.AutoscalerArgs, which hydra-ci-guard pins exactly:
+          # --kubeconfig is the workload cluster, and with the cloud config
+          # authoritative and no --cloud-config the management side is this
+          # pod's own ServiceAccount. Discovery selects {{ .Name }}'s pools
+          # (a filter; the Role is the boundary). A pod with a disk-backed
+          # emptyDir or a hostPath makes its node unremovable.
           args:
-            - --cloud-provider=clusterapi
-            # The workload cluster. With the cloud config authoritative and
-            # no --cloud-config, the management side is this pod's own
-            # ServiceAccount (in-cluster).
-            - --kubeconfig=/etc/kubernetes/workload/value
-            - --clusterapi-cloud-config-authoritative
-            # Selects {{ .Name }}'s pools; the namespace also scopes what the
-            # autoscaler watches here. A filter, not a boundary: the Role
-            # above is the boundary.
-            - --node-group-auto-discovery=clusterapi:namespace={{ .Namespace }},clusterName={{ .Name }}
-            # A pod with a disk-backed emptyDir or a hostPath keeps its node
-            # makes its node unremovable (the default, pinned).
-            - --skip-nodes-with-local-storage=true
-            - --v=4
+{{- range .Args }}
+            - {{ q . }}
+{{- end }}
           volumeMounts:
             - name: workload-kubeconfig
               mountPath: /etc/kubernetes/workload

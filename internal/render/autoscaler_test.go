@@ -117,6 +117,17 @@ func TestScaleDownFalse(t *testing.T) {
 	if dig(compute, "metadata", "annotations", threshold) != nil || dig(compute, "spec", "template", "metadata", "labels", ScaleDownLabelKey) != nil {
 		t.Error("demo-compute scales down, yet carries the exemption")
 	}
+	// Threshold 0 alone lets an empty node go on Cluster Autoscaler >=1.35
+	// (at or below the threshold): the unneeded and unready times hold it.
+	for _, opt := range []string{"scaledownunneededtime", "scaledownunreadytime"} {
+		key := "cluster.x-k8s.io/autoscaling-options-" + opt
+		if dig(sys, "metadata", "annotations", key) != "87600h" {
+			t.Errorf("demo-system (scaleDown: false) lacks %s", key)
+		}
+		if dig(compute, "metadata", "annotations", key) != nil {
+			t.Errorf("demo-compute scales down, yet carries %s", key)
+		}
+	}
 }
 
 // The policy is versioned on both objects, and keys on the names render

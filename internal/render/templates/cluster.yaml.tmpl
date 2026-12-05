@@ -460,9 +460,16 @@ metadata:
     capacity.cluster-autoscaler.kubernetes.io/labels: {{ q .NodeLabels }}
 {{- end }}
 {{- if not .Spec.Autoscaling.ScalesDown }}
-    # scaleDown: false. No node here ever counts as underutilized, so Cluster
-    # Autoscaler never picks one to remove.
+    # scaleDown: false. A node above 0 utilization is never underutilized,
+    # and every node here, an empty one included (Cluster Autoscaler >=1.35
+    # removes a node at or below the threshold, so 0 alone lets an empty one
+    # go), must stay unneeded or unready for ten years before it is a
+    # candidate. That holds from the autoscaler's next scan, before the
+    # Machines' hydra.io/scale-down label arrives; the label's admission
+    # policy is the fence behind it.
     cluster.x-k8s.io/autoscaling-options-scaledownutilizationthreshold: "0"
+    cluster.x-k8s.io/autoscaling-options-scaledownunneededtime: "87600h"
+    cluster.x-k8s.io/autoscaling-options-scaledownunreadytime: "87600h"
 {{- end }}
 {{- end }}
 spec:
