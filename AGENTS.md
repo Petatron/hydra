@@ -35,7 +35,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 | `CNI ready` waits for Cilium's agents and operator to roll out (read through the workload kubeconfig) | PET-103 | implemented, CAPD e2e (hardware proof pending) |
 | `hydra ci render` / `ci init` (a CI deploy's management-cluster access, rendered from the clusters' hydra.yaml) | PET-104 | implemented; live on the reference management cluster |
 | `spec.controlPlane.authentication` (OIDC issuers for the API server), `ci render --user`, `ci token` | PET-106 | implemented; kind OIDC e2e in GitHub Actions (live rollout pending) |
-| `spec.autoscaler: hydra` (the cluster's Cluster Autoscaler on the management cluster, fenced by a machine policy and `hydra-ci-guard`), `scaleDown: false` pools, `cluster render --machine-policy` | PET-110 | implemented, CAPD e2e (hardware proof pending) |
+| `spec.autoscaler: hydra` (the cluster's Cluster Autoscaler on the management cluster, fenced by a machine policy and `hydra-ci-guard`), `scaleDown: false` pools, `cluster render --machine-policy` | PET-110 | implemented; proven on hardware (hydra-wl0: Lease takeover, scale-up from zero and scale-down) |
 
 ## Layout
 
