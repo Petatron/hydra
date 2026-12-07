@@ -48,18 +48,21 @@ refresh the Ubuntu serial is PET-63's decision.
 
 ## Use it
 
-On the hypervisor that holds the cluster's storage pool (`k8s-workers` here):
+Anywhere with `virsh` access to the hypervisor that holds the cluster's storage pool (`k8s-workers`
+here; through libvirt, so no root on the hypervisor):
 
 ```bash
 tag=node-image/v1.35.3-1
 img=hydra-node-ubuntu-24.04-k8s-v1.35.3-1-amd64.qcow2
 gh release download "$tag" -R Petatron/hydra -p "$img" -p "$img.sha256"
 sha256sum -c "$img.sha256"
-pool_dir=$(virsh pool-dumpxml k8s-workers | sed -n 's:.*<path>\(.*\)</path>.*:\1:p')
-sudo install -m 0644 "$img" "$pool_dir/$img"
+virsh vol-create-as k8s-workers "$img" "$(stat -c %s "$img")" --format qcow2
+virsh vol-upload --pool k8s-workers "$img" "$img"
 virsh pool-refresh k8s-workers
-virsh vol-info --pool k8s-workers "$img"
+virsh vol-dumpxml --pool k8s-workers "$img" | grep -E "<format|<capacity"
 ```
+
+`hydra validate` checks that the image is in the pool.
 
 Then, in `hydra.yaml`:
 
