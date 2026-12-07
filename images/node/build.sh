@@ -98,7 +98,7 @@ sed -n '/^HYDRA-BUILD-BEGIN$/,/^HYDRA-\(PACKAGES-BEGIN\|BUILD-FAILED\)$/p' "$wor
 if ! grep -q '^HYDRA-BUILD-OK$' "$work/console.log"; then
   if ! grep -q '^HYDRA-BUILD-BEGIN$' "$work/console.log"; then
     echo "customize.sh never started in the build VM; console:" >&2
-    tail -150 "$work/console.log" >&2
+    tr -d '\r' < "$work/serial.log" | tail -150 >&2
   fi
   echo "customize.sh did not succeed in the build VM" >&2
   exit 1
