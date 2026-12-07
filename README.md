@@ -113,7 +113,7 @@ autoscaled node pools, are in [`examples/`](examples/).
 | `metadata.namespace` | `default` | Management-cluster namespace for the objects |
 | `spec.kubernetesVersion` | `v1.35.3` | |
 | `spec.hypervisor` | (provider-wide) | `address` + `credentialsSecretName` (default `<name>-libvirt-pki`) |
-| `spec.image.bootstrap` | `packages` | `packages` installs containerd and Kubernetes at boot; `prebaked` expects an image that carries them |
+| `spec.image.bootstrap` | `packages` | `packages` installs containerd and Kubernetes at boot, from the distribution mirror and pkgs.k8s.io; `prebaked` boots the [Hydra node image](images/node/README.md), which carries them, so no package mirror is needed at boot (PET-77) |
 | `spec.network.controlPlaneEndpoint` | — | IPv4 or DNS name (port 6443 only). Required unless `managedNetwork` is set, in which case Hydra picks it |
 | `spec.network.podCIDR` / `serviceCIDR` | `10.244.0.0/16` / `10.96.0.0/12` | The pod CIDR is also Cilium's IPAM pool and must hold a /24 per node; the service CIDR may be at most a /12 |
 | `spec.network.cni` | `hydra` | `hydra` installs Cilium through CAAPH; `external` installs no CNI, for a CNI managed elsewhere (see below) |

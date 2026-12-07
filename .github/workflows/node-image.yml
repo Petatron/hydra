@@ -1,0 +1,151 @@
+name: Node image
+
+# The Hydra node image (PET-77): the Ubuntu cloud image with containerd and
+# kubelet/kubeadm/kubectl already installed, for clusters whose hydra.yaml says
+# `image.bootstrap: prebaked`, so a booting machine needs no package mirror.
+# Inputs: images/node/image.env. Procedure: images/node/README.md.
+#
+#   pull_request touching images/node or this file -> build + smoke test
+#   push to main whose image.env version has no node-image/v* tag yet
+#       -> build + smoke test, then tag node-image/v<k8s>-<rev> on that commit
+#          and publish the image as a GitHub Release (never marked latest,
+#          so the CLI's latest release stays the CLI's)
+#   manual run -> build + smoke test, publish nothing
+#
+# Never publishes from pull_request.
+on:
+  pull_request:
+    paths:
+      - images/node/**
+      - .github/workflows/node-image.yml
+  push:
+    branches: [main]
+    paths:
+      - images/node/**
+      - .github/workflows/node-image.yml
+  workflow_dispatch:
+
+concurrency:
+  group: node-image-${{ github.event_name == 'push' && 'main' || github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  resolve:
+    name: Resolve image version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # the existing node-image tags decide whether to publish
+      - name: Resolve
+        id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . images/node/image.env
+          tag="node-image/v${KUBERNETES_VERSION#v}-${IMAGE_REVISION}"
+          publish=false
+          if [ "$EVENT" = push ]; then
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "::notice::$tag already exists; image.env needs a new IMAGE_REVISION to publish another image"
+            else
+              publish=true
+              echo "::notice::publishing $tag from $GITHUB_SHA"
+            fi
+          fi
+          { echo "tag=$tag"; echo "publish=$publish"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and smoke-test
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libguestfs-tools qemu-utils qemu-system-x86 cloud-image-utils
+          # Let the smoke test use KVM (GitHub-hosted Linux runners expose it).
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # Root: libguestfs boots the runner's own kernel, which Ubuntu keeps 0600.
+      - name: Build
+        run: |
+          sudo --preserve-env=LIBGUESTFS_BACKEND images/node/build.sh out
+          sudo chown -R "$(id -u):$(id -g)" out
+        env:
+          LIBGUESTFS_BACKEND: direct
+      - name: Smoke test (boot with no network)
+        run: images/node/smoke.sh out/*.qcow2
+      - name: Keep the package list
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-image-packages
+          path: out/*.packages.txt
+          retention-days: 30
+      - name: Keep the image for publishing
+        if: needs.resolve.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-image
+          path: out/
+          retention-days: 1
+          compression-level: 0   # already compressed qcow2
+
+  publish:
+    name: Publish
+    needs: [resolve, build]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create the node-image tag and its Release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: node-image
+          path: out
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd out
+          sha256sum -c ./*.sha256
+          img="$(ls ./*.qcow2)"
+          img="${img#./}"
+          {
+            echo "Hydra node image for \`image.bootstrap: prebaked\` (PET-77)."
+            echo
+            echo "Built by \`images/node/build.sh\` from \`images/node/image.env\` at $GITHUB_SHA."
+            echo "Copy it into the cluster's storage pool and set \`spec.image.name\` to \`$img\`;"
+            echo "see \`images/node/README.md\`."
+            echo
+            echo '```'
+            cat ./*.sha256
+            echo '```'
+            echo
+            echo '```'
+            grep -E '^(containerd|kubelet|kubeadm|kubectl|qemu-guest-agent|linux-image-[0-9])' ./*.packages.txt
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" ./*.qcow2 ./*.sha256 ./*.packages.txt \
+            --repo "$REPO" --target "$GITHUB_SHA" --title "$TAG" \
+            --notes-file notes.md --latest=false
