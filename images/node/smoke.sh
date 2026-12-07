@@ -2,7 +2,8 @@
 # Boots a built node image with NO network interface and checks, from inside
 # the guest, that it carries what `bootstrap: prebaked` promises (PET-77):
 # containerd running with the systemd cgroup driver, kubelet/kubeadm/kubectl
-# at the image's Kubernetes version and held, and qemu-guest-agent installed.
+# at the image's Kubernetes version and held, and qemu-guest-agent running
+# once a guest-agent channel is attached, as the provider attaches one.
 # Without a NIC nothing can come from a mirror, so a pass means the image
 # alone is enough.
 #
@@ -13,7 +14,8 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-img="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+arg="${1:?usage: smoke.sh <image.qcow2>}"
+img="$(cd "$(dirname "$arg")" && pwd)/$(basename "$arg")"
 # shellcheck source-path=SCRIPTDIR source=image.env
 . "$here/image.env"
 want_pkg="${KUBERNETES_VERSION#v}"
@@ -37,6 +39,7 @@ runcmd:
       echo "kubectl=\$(kubectl version --client 2>/dev/null | sed -n 's/^Client Version: //p')"
       echo "held=\$(apt-mark showhold | sort | tr '\n' ' ')"
       echo "qga=\$(dpkg-query -W -f '\${Status}' qemu-guest-agent)"
+      echo "qgaactive=\$(systemctl is-active qemu-guest-agent)"
       echo "crictl=\$(crictl --runtime-endpoint unix:///run/containerd/containerd.sock info >/dev/null 2>&1 && echo ok || echo fail)"
       echo "HYDRA-SMOKE-END"
     } > /dev/ttyS1 2>&1
@@ -52,10 +55,14 @@ timeout 900 qemu-system-x86_64 \
   -machine q35,accel="$accel" -cpu max -m 2048 -smp 2 \
   -drive file="$work/disk.qcow2",if=virtio,format=qcow2 \
   -drive file="$work/seed.iso",if=virtio,format=raw,readonly=on \
+  -device virtio-serial -chardev socket,path="$work/qga.sock",server=on,wait=off,id=qga0 \
+  -device virtserialport,chardev=qga0,name=org.qemu.guest_agent.0 \
   -nic none -display none -no-reboot \
   -serial file:"$work/serial.log" -serial file:"$work/report.log" || {
     echo "qemu failed or timed out; last console lines:" >&2
-    tail -50 "$work/serial.log" >&2 || true
+    tr -d '\r' < "$work/serial.log" | tail -50 >&2 || true
+    echo "what the smoke check printed:" >&2
+    tr -d '\r' < "$work/report.log" | tail -50 >&2 || true
     exit 1
   }
 
@@ -77,5 +84,8 @@ check kubelet "$KUBERNETES_VERSION"
 check kubectl "$KUBERNETES_VERSION"
 check held "kubeadm kubectl kubelet "
 check qga "install ok installed"
+# Started by udev when the provider's guest-agent channel appears (the
+# unit is static), as this VM's virtio-serial port stands in for.
+check qgaactive active
 check crictl ok
 exit "$fail"

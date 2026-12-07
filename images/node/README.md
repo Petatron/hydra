@@ -14,7 +14,8 @@ The node image is the same cloud image with those packages already installed. A 
 - The Ubuntu cloud image named in [`image.env`](image.env), pinned by serial and SHA256.
 - `containerd` from the Ubuntu archive, configured for the systemd cgroup driver, enabled.
 - `kubelet`, `kubeadm`, `kubectl` at `KUBERNETES_VERSION` from `pkgs.k8s.io`, held.
-- `qemu-guest-agent`.
+- `qemu-guest-agent`. Its unit is static: udev starts it when the machine's guest-agent channel
+  appears, which the provider adds to every domain. It is not, and cannot be, `systemctl enable`d.
 - `/etc/hydra/node-image`, which records the image version and Kubernetes version.
 
 No machine-id, SSH host keys, cloud-init state or apt lists are kept, so each machine gets its own.
@@ -56,7 +57,7 @@ tag=node-image/v1.35.3-1
 img=hydra-node-ubuntu-24.04-k8s-v1.35.3-1-amd64.qcow2
 gh release download "$tag" -R Petatron/hydra -p "$img" -p "$img.sha256"
 sha256sum -c "$img.sha256"
-virsh vol-create-as k8s-workers "$img" "$(stat -c %s "$img")" --format qcow2
+virsh vol-create-as k8s-workers "$img" "$(wc -c < "$img" | tr -d ' ')" --format qcow2
 virsh vol-upload --pool k8s-workers "$img" "$img"
 virsh pool-refresh k8s-workers
 virsh vol-dumpxml --pool k8s-workers "$img" | grep -E "<format|<capacity"

@@ -1,6 +1,6 @@
 # hydra CLI. `make help` lists the targets.
 
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+VERSION ?= $(shell git describe --tags --match 'v*' --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -X github.com/Petatron/hydra/internal/cli.Version=$(VERSION)
 
 LOCALBIN ?= $(shell pwd)/bin

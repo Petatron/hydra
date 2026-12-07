@@ -54,6 +54,11 @@ cat > "$work/user-data" <<UD
 #cloud-config
 users: []
 ssh_pwauth: false
+# Keep apt's own timers out of this boot, so nothing upgrades packages
+# before customize.sh or refills the apt lists after it. --runtime: the image
+# keeps them as Ubuntu ships them (PET-63 decides node updates).
+bootcmd:
+  - systemctl mask --runtime --now apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service
 write_files:
   - path: /root/hydra-customize.sh
     permissions: "0700"
@@ -88,7 +93,9 @@ timeout 1800 qemu-system-x86_64 \
   -nic user,model=virtio-net-pci -display none -no-reboot \
   -serial file:"$work/serial.log" -serial file:"$work/report.log" || {
     echo "build VM failed or timed out; last console lines:" >&2
-    tail -80 "$work/serial.log" >&2 || true
+    tr -d '\r' < "$work/serial.log" | tail -80 >&2 || true
+    echo "last lines customize.sh printed:" >&2
+    tr -d '\r' < "$work/report.log" | tail -80 >&2 || true
     exit 1
   }
 tr -d '\r' < "$work/report.log" > "$work/console.log"
