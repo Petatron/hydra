@@ -14,7 +14,7 @@ K8S_MINOR="$(echo "$K8S_VERSION" | cut -d. -f1,2)" # v1.35
 
 export DEBIAN_FRONTEND=noninteractive
 aptget() {
-  apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Dpkg::Options::=--force-confold "$@"
+  apt-get -o DPkg::Lock::Timeout=600 -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Dpkg::Options::=--force-confold "$@"
 }
 
 aptget update

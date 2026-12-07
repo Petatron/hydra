@@ -90,10 +90,14 @@ timeout 1800 qemu-system-x86_64 \
   }
 tr -d '\r' < "$work/serial.log" > "$work/console.log"
 
-sed -n '/HYDRA-BUILD-BEGIN/,/HYDRA-PACKAGES-BEGIN/p' "$work/console.log" | tail -40
+# What customize.sh printed (its `sh -x` trace), without the package list.
+sed -n '/^HYDRA-BUILD-BEGIN$/,/^HYDRA-\(PACKAGES-BEGIN\|BUILD-FAILED\)$/p' "$work/console.log"
 if ! grep -q '^HYDRA-BUILD-OK$' "$work/console.log"; then
-  echo "customize.sh did not succeed in the build VM; console:" >&2
-  sed -n '/HYDRA-BUILD-BEGIN/,$p' "$work/console.log" | tail -120 >&2
+  if ! grep -q '^HYDRA-BUILD-BEGIN$' "$work/console.log"; then
+    echo "customize.sh never started in the build VM; console:" >&2
+    tail -150 "$work/console.log" >&2
+  fi
+  echo "customize.sh did not succeed in the build VM" >&2
   exit 1
 fi
 sed -n '/^HYDRA-PACKAGES-BEGIN$/,/^HYDRA-PACKAGES-END$/p' "$work/console.log" \
