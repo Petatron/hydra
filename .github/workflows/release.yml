@@ -217,3 +217,102 @@ jobs:
           set -- --title "$TAG" --generate-notes --verify-tag -R "$GITHUB_REPOSITORY"
           case "$TAG" in *-*) set -- "$@" --prerelease ;; esac
           gh release create "$TAG" dist/* "$@"
+
+  # Publishes the release to the Homebrew tap Petatron/homebrew-tap (PET-111),
+  # so `brew install petatron/tap/hydra` installs it. Its own job, after the
+  # Release exists: a tap failure never fails or undoes a release, and "Re-run
+  # failed jobs" retries only this. To publish a release by hand instead, see
+  # "The Homebrew tap" in docs/releasing.md.
+  #
+  # It writes to the tap with a short-lived token from the GitHub App
+  # "hydra-homebrew-tap", installed on Petatron/homebrew-tap only: its client
+  # ID is the variable HOMEBREW_TAP_APP_CLIENT_ID and its key the secret
+  # HOMEBREW_TAP_APP_PRIVATE_KEY. This repository's own token stays read-only.
+  homebrew:
+    name: Update the Homebrew tap
+    needs: [version, publish]
+    # Pre-releases (a "-" in the tag) never reach the tap.
+    if: needs.version.outputs.release == 'true' && !contains(needs.version.outputs.tag, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TAP: Petatron/homebrew-tap
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # every v* tag decides whether TAG is the newest
+
+      # A hand-pushed tag for an older version (a backport) must not move the
+      # tap back. Decided from the tags, not GitHub's "Latest" flag, which
+      # gh release create may give to a backport. This job starts after
+      # publish, so the checkout above already has TAG.
+      - name: Check this is the newest release
+        id: latest
+        run: |
+          newest="$(git tag -l 'v*' | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n1)"
+          if [ "$newest" = "$TAG" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$TAG is not the newest release (${newest:-none}); the tap is left alone"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # From the published Release, not the build job's dist/: the formula
+      # must match the bytes users download.
+      - name: Render the formula
+        if: steps.latest.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p checksums.txt -D "$RUNNER_TEMP"
+          hack/brew-formula.sh "$TAG" "$RUNNER_TEMP/checksums.txt" > "$RUNNER_TEMP/hydra.rb"
+          cat "$RUNNER_TEMP/hydra.rb"
+
+      # Fail, never skip: a quietly skipped update leaves the tap stale.
+      - name: Check the tap App is configured
+        if: steps.latest.outputs.publish == 'true'
+        env:
+          CLIENT_ID: ${{ vars.HOMEBREW_TAP_APP_CLIENT_ID }}
+          HAS_KEY: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY != '' }}
+        run: |
+          [ -n "$CLIENT_ID" ] || { echo "::error::variable HOMEBREW_TAP_APP_CLIENT_ID is not set; see docs/releasing.md"; exit 1; }
+          [ "$HAS_KEY" = "true" ] || { echo "::error::secret HOMEBREW_TAP_APP_PRIVATE_KEY is not set; see docs/releasing.md"; exit 1; }
+
+      - name: Mint a token for the tap
+        if: steps.latest.outputs.publish == 'true'
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.HOMEBREW_TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: Petatron
+          repositories: homebrew-tap
+          permission-contents: write
+
+      # Through the contents API, so no credential is written into a git
+      # remote or onto disk. Re-runnable: an identical formula is left alone.
+      - name: Push the formula
+        if: steps.latest.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          path=Formula/hydra.rb
+          new="$(base64 -w0 "$RUNNER_TEMP/hydra.rb")"
+          if cur="$(gh api "repos/$TAP/contents/$path" 2>"$RUNNER_TEMP/err")"; then
+            sha="$(echo "$cur" | jq -r .sha)"
+            if [ "$(echo "$cur" | jq -r .content | tr -d '\n')" = "$new" ]; then
+              echo "$TAP already has the formula for $TAG"
+              exit 0
+            fi
+            set -- -f sha="$sha"
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/err"; then
+            set --
+          else
+            cat "$RUNNER_TEMP/err" >&2
+            exit 1
+          fi
+          gh api -X PUT "repos/$TAP/contents/$path" \
+            -f message="hydra ${TAG#v}" -f content="$new" "$@" --jq .commit.html_url

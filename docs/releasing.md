@@ -9,7 +9,9 @@ another and superseded), `.github/workflows/release.yml`:
 2. builds `hydra-{linux,darwin}-{amd64,arm64}` and `checksums.txt` with `make dist VERSION=vX.Y.Z`,
    and checks that the linux/amd64 binary reports `hydra vX.Y.Z`;
 3. creates the annotated tag `vX.Y.Z` on that commit, then the GitHub Release `vX.Y.Z` with the
-   binaries and checksums attached. A version with a `-` (`0.4.0-rc.1`) is marked a pre-release.
+   binaries and checksums attached. A version with a `-` (`0.4.0-rc.1`) is marked a pre-release;
+4. publishes the release to the Homebrew tap (see [The Homebrew tap](#the-homebrew-tap)), unless it is
+   a pre-release or not the newest release.
 
 Any other push to `main` stops after the version job. A manual run (`workflow_dispatch`) builds the
 binaries as a workflow artifact and never publishes.
@@ -97,4 +99,48 @@ The tag is the lock: once `vX.Y.Z` names a commit, only that commit can produce 
 gh release view vX.Y.Z -R Petatron/hydra --json assets --jq '.assets[].name'
 v=vX.Y.Z; curl -fsSL "https://github.com/Petatron/hydra/releases/download/$v/hydra-darwin-arm64" -o /tmp/hydra \
   && chmod +x /tmp/hydra && /tmp/hydra version
+brew update && brew upgrade petatron/tap/hydra && hydra version   # once the homebrew job is green
 ```
+
+## The Homebrew tap
+
+`brew install petatron/tap/hydra` installs from
+[Petatron/homebrew-tap](https://github.com/Petatron/homebrew-tap), whose `Formula/hydra.rb` installs
+the release binaries (PET-111). `hack/brew-formula.sh vX.Y.Z checksums.txt` prints the formula for a
+release; nobody edits it by hand.
+
+The release workflow's **Update the Homebrew tap** job runs after the Release is published:
+
+- It renders the formula from the published Release's `checksums.txt`, so the formula matches the
+  bytes users download.
+- It commits it to the tap as `hydra X.Y.Z` with a token from the GitHub App `hydra-homebrew-tap`,
+  minted for this run and limited to `contents: write` on the tap. This repository's own token stays
+  read-only.
+- It skips a pre-release, and a release that is not the newest `vX.Y.Z` tag (a hand-pushed backport
+  must not move the tap back). It decides from the tags, not GitHub's "Latest" flag.
+- It **fails** when the App's variable or secret is missing, rather than leaving the tap stale.
+- A failure here never fails or undoes the release. Fix the cause, then **Re-run failed jobs**; an
+  identical formula already in the tap is left alone. Never **Re-run all jobs**: the Release now
+  exists, so the version job decides there is nothing to release, this job is skipped, and the run
+  goes green with the tap still stale.
+
+**The App** (made once by an org owner, never by an agent):
+
+1. Org settings → Developer settings → GitHub Apps → New. Name `hydra-homebrew-tap`; no webhook;
+   repository permission **Contents: Read and write** only (Metadata: Read is implied).
+2. Install it on **Petatron/homebrew-tap only**.
+3. In Petatron/hydra → Settings → Secrets and variables → Actions: variable
+   `HOMEBREW_TAP_APP_CLIENT_ID` = the App's client ID, secret `HOMEBREW_TAP_APP_PRIVATE_KEY` = a
+   private key generated for it. Delete the downloaded key file afterwards.
+
+**By hand**, for a release the job did not publish (any person with write access to the tap):
+
+```bash
+gh release download vX.Y.Z -R Petatron/hydra -p checksums.txt -D /tmp/hydra-vX.Y.Z
+hack/brew-formula.sh vX.Y.Z /tmp/hydra-vX.Y.Z/checksums.txt > /tmp/hydra-vX.Y.Z/hydra.rb \
+  && mv /tmp/hydra-vX.Y.Z/hydra.rb ../homebrew-tap/Formula/hydra.rb   # a refusal leaves the tap untouched
+```
+
+Then commit it in the tap as `hydra X.Y.Z`. Before changing the formula's shape, prove it on a Mac
+from a local tap (`brew tap-new`, copy the formula in): `brew install`, `brew test` and
+`brew audit --strict --online` must all pass. `make test-brew-formula` checks the generator only.

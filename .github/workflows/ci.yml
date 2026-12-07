@@ -97,6 +97,8 @@ jobs:
           fetch-depth: 0   # the check compares VERSION with every v* tag
       - name: Test hack/version.sh
         run: make test-version
+      - name: Test hack/brew-formula.sh
+        run: make test-brew-formula
 
       - name: Check VERSION
         run: |
