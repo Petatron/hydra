@@ -14,7 +14,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 img="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
-# shellcheck source=image.env
+# shellcheck source-path=SCRIPTDIR source=image.env
 . "$here/image.env"
 want_pkg="${KUBERNETES_VERSION#v}"
 

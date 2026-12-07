@@ -5,6 +5,10 @@
 # read access to the host kernel in /boot (libguestfs boots it in its
 # appliance; on Ubuntu run as root, or chmod 0644 /boot/vmlinuz-*).
 #
+# The appliance resolves names with the host's /etc/resolv.conf, so it must name
+# a server the appliance can reach: not a loopback stub such as
+# systemd-resolved's 127.0.0.53 (on such hosts, use /run/systemd/resolve/resolv.conf).
+#
 # Usage: images/node/build.sh <output dir>
 # Writes into <output dir>:
 #   hydra-node-ubuntu-<ubuntu>-k8s-<k8s>-<rev>-amd64.qcow2   the image (compressed qcow2)
@@ -17,7 +21,7 @@ out="${1:?usage: build.sh <output dir>}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 
-# shellcheck source=image.env
+# shellcheck source-path=SCRIPTDIR source=image.env
 . "$here/image.env"
 
 for v in KUBERNETES_VERSION IMAGE_REVISION UBUNTU_VERSION UBUNTU_SERIES UBUNTU_SERIAL UBUNTU_IMAGE_SHA256; do
@@ -42,6 +46,12 @@ echo "$UBUNTU_IMAGE_SHA256  $work/base.img" | sha256sum -c -
 qemu-img convert -O qcow2 "$work/base.img" "$work/node.qcow2"
 # Room for the packages; machines are resized from the image at clone time.
 qemu-img resize "$work/node.qcow2" 6G
+
+if grep -qE '^nameserver[[:space:]]+127\.' /etc/resolv.conf; then
+  echo "/etc/resolv.conf names a loopback resolver, which the libguestfs appliance cannot reach;" >&2
+  echo "point it at real servers first (e.g. ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf)" >&2
+  exit 1
+fi
 
 echo "==> customizing (Kubernetes $KUBERNETES_VERSION, image $version)"
 export LIBGUESTFS_BACKEND="${LIBGUESTFS_BACKEND:-direct}"

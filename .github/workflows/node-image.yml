@@ -85,6 +85,13 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      # virt-customize gives the appliance the host's /etc/resolv.conf, and the
+      # runner's is systemd-resolved's stub (127.0.0.53), which the appliance
+      # cannot reach. Point it at the real upstream servers for the build.
+      - name: Use upstream DNS servers
+        run: |
+          sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+          grep '^nameserver' /etc/resolv.conf
       # Root: libguestfs boots the runner's own kernel, which Ubuntu keeps 0600.
       - name: Build
         run: |
