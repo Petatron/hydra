@@ -21,12 +21,12 @@ sums="$2"
 
 [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
 	die "tag '$tag' is not vX.Y.Z (pre-releases are not published to the tap)"
-[ -r "$sums" ] || die "cannot read $sums"
+[ -f "$sums" ] && [ -r "$sums" ] || die "cannot read $sums"
 
 # sha PLATFORM: the one SHA256 checksums.txt records for hydra-PLATFORM.
 sha() {
 	local want="hydra-$1" found
-	found="$(awk -v f="$want" '$2 == f || $2 == "*" f { print $1 }' "$sums")"
+	found="$(awk -v f="$want" 'NF == 2 && ($2 == f || $2 == "*" f) { print $1 }' "$sums")"
 	[ -n "$found" ] || die "$sums has no line for $want"
 	[ "$(printf '%s\n' "$found" | wc -l)" -eq 1 ] || die "$sums has more than one line for $want"
 	[[ "$found" =~ ^[0-9a-f]{64}$ ]] || die "$sums: '$found' for $want is not a SHA256"
@@ -49,7 +49,7 @@ class Hydra < Formula
 
   livecheck do
     url :stable
-    strategy :github_latest
+    regex(/^v(\\d+\\.\\d+\\.\\d+)$/i)
   end
 
   on_macos do

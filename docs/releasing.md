@@ -120,7 +120,9 @@ The release workflow's **Update the Homebrew tap** job runs after the Release is
   must not move the tap back). It decides from the tags, not GitHub's "Latest" flag.
 - It **fails** when the App's variable or secret is missing, rather than leaving the tap stale.
 - A failure here never fails or undoes the release. Fix the cause, then **Re-run failed jobs**; an
-  identical formula already in the tap is left alone.
+  identical formula already in the tap is left alone. Never **Re-run all jobs**: the Release now
+  exists, so the version job decides there is nothing to release, this job is skipped, and the run
+  goes green with the tap still stale.
 
 **The App** (made once by an org owner, never by an agent):
 

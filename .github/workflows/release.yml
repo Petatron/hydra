@@ -247,12 +247,11 @@ jobs:
 
       # A hand-pushed tag for an older version (a backport) must not move the
       # tap back. Decided from the tags, not GitHub's "Latest" flag, which
-      # gh release create may give to a backport. The publish job created TAG
-      # through the API, so fetch it too.
+      # gh release create may give to a backport. This job starts after
+      # publish, so the checkout above already has TAG.
       - name: Check this is the newest release
         id: latest
         run: |
-          git fetch -q --tags origin
           newest="$(git tag -l 'v*' | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n1)"
           if [ "$newest" = "$TAG" ]; then
             echo "publish=true" >> "$GITHUB_OUTPUT"
@@ -300,10 +299,6 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
-          # The App must be installed on the tap: a missing install reads as 404
-          # below, which would look like a missing file.
-          gh api "repos/$TAP" --jq .full_name >/dev/null ||
-            { echo "::error::the App cannot see $TAP; install hydra-homebrew-tap on it"; exit 1; }
           path=Formula/hydra.rb
           new="$(base64 -w0 "$RUNNER_TEMP/hydra.rb")"
           if cur="$(gh api "repos/$TAP/contents/$path" 2>"$RUNNER_TEMP/err")"; then
