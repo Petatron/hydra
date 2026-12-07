@@ -39,7 +39,7 @@ runcmd:
       echo "qga=\$(dpkg-query -W -f '\${Status}' qemu-guest-agent)"
       echo "crictl=\$(crictl --runtime-endpoint unix:///run/containerd/containerd.sock info >/dev/null 2>&1 && echo ok || echo fail)"
       echo "HYDRA-SMOKE-END"
-    } > /dev/ttyS0 2>&1
+    } > /dev/ttyS1 2>&1
   - poweroff
 UD
 printf 'instance-id: hydra-smoke\nlocal-hostname: hydra-smoke\n' > "$work/meta-data"
@@ -52,13 +52,14 @@ timeout 900 qemu-system-x86_64 \
   -machine q35,accel="$accel" -cpu max -m 2048 -smp 2 \
   -drive file="$work/disk.qcow2",if=virtio,format=qcow2 \
   -drive file="$work/seed.iso",if=virtio,format=raw,readonly=on \
-  -nic none -display none -serial file:"$work/serial.log" -no-reboot || {
+  -nic none -display none -no-reboot \
+  -serial file:"$work/serial.log" -serial file:"$work/report.log" || {
     echo "qemu failed or timed out; last console lines:" >&2
     tail -50 "$work/serial.log" >&2 || true
     exit 1
   }
 
-result="$(sed -n '/HYDRA-SMOKE-BEGIN/,/HYDRA-SMOKE-END/p' "$work/serial.log" | tr -d '\r')"
+result="$(sed -n '/HYDRA-SMOKE-BEGIN/,/HYDRA-SMOKE-END/p' "$work/report.log" | tr -d '\r')"
 echo "$result"
 [ -n "$result" ] || { echo "no smoke output; last console lines:" >&2; tail -80 "$work/serial.log" >&2; exit 1; }
 

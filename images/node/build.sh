@@ -46,8 +46,10 @@ echo "$UBUNTU_IMAGE_SHA256  $work/base.img" | sha256sum -c -
 qemu-img convert -O qcow2 "$work/base.img" "$work/node.qcow2"
 qemu-img resize "$work/node.qcow2" 6G
 
-# The build boot: no user (cloud-init creates none), no SSH, customize.sh
-# reports to the serial console between markers, then the guest powers off.
+# The build boot: no user (cloud-init creates none), no SSH. customize.sh
+# reports on the second serial port (ttyS1), not the console: the console's
+# getty hangs ttyS0 up when it starts, which would kill the script. Then the
+# guest powers off.
 cat > "$work/user-data" <<UD
 #cloud-config
 users: []
@@ -59,7 +61,7 @@ write_files:
     content: $(base64 -w0 "$here/customize.sh")
 runcmd:
   - |
-    exec > /dev/ttyS0 2>&1
+    exec > /dev/ttyS1 2>&1
     echo "HYDRA-BUILD-BEGIN"
     if sh -x /root/hydra-customize.sh '$KUBERNETES_VERSION' '$version'; then
       echo "HYDRA-PACKAGES-BEGIN"
@@ -83,12 +85,13 @@ timeout 1800 qemu-system-x86_64 \
   -machine q35,accel="$accel" -cpu max -m 2048 -smp 2 \
   -drive file="$work/node.qcow2",if=virtio,format=qcow2 \
   -drive file="$work/seed.iso",if=virtio,format=raw,readonly=on \
-  -nic user,model=virtio-net-pci -display none -serial file:"$work/serial.log" -no-reboot || {
+  -nic user,model=virtio-net-pci -display none -no-reboot \
+  -serial file:"$work/serial.log" -serial file:"$work/report.log" || {
     echo "build VM failed or timed out; last console lines:" >&2
     tail -80 "$work/serial.log" >&2 || true
     exit 1
   }
-tr -d '\r' < "$work/serial.log" > "$work/console.log"
+tr -d '\r' < "$work/report.log" > "$work/console.log"
 
 # What customize.sh printed (its `sh -x` trace), without the package list.
 sed -n '/^HYDRA-BUILD-BEGIN$/,/^HYDRA-\(PACKAGES-BEGIN\|BUILD-FAILED\)$/p' "$work/console.log"
