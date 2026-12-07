@@ -79,26 +79,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libguestfs-tools qemu-utils qemu-system-x86 cloud-image-utils
-          # Let the smoke test use KVM (GitHub-hosted Linux runners expose it).
+            qemu-utils qemu-system-x86 cloud-image-utils
+          # Let the build and the smoke test use KVM (GitHub-hosted Linux runners expose it).
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      # virt-customize gives the appliance the host's /etc/resolv.conf, and the
-      # runner's is systemd-resolved's stub (127.0.0.53), which the appliance
-      # cannot reach. Point it at the real upstream servers for the build.
-      - name: Use upstream DNS servers
-        run: |
-          sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
-          grep '^nameserver' /etc/resolv.conf
-      # Root: libguestfs boots the runner's own kernel, which Ubuntu keeps 0600.
       - name: Build
-        run: |
-          sudo --preserve-env=LIBGUESTFS_BACKEND images/node/build.sh out
-          sudo chown -R "$(id -u):$(id -g)" out
-        env:
-          LIBGUESTFS_BACKEND: direct
+        run: images/node/build.sh out
       - name: Smoke test (boot with no network)
         run: images/node/smoke.sh out/*.qcow2
       - name: Keep the package list

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs INSIDE the image, under virt-customize, at build time (PET-77).
+# Runs INSIDE the build VM that build.sh boots, as root, once (PET-77).
 # Installs exactly what the `packages` bootstrap in
 # internal/render/templates/cluster.yaml.tmpl installs at boot, so a machine
 # booted from this image with `bootstrap: prebaked` needs no package mirror.
@@ -50,4 +50,8 @@ rm -rf /var/lib/apt/lists/*
 truncate -s 0 /etc/machine-id
 rm -f /var/lib/dbus/machine-id
 rm -f /etc/ssh/ssh_host_*
-cloud-init clean --logs --seed 2>/dev/null || true
+# This boot's cloud-init state, logs, generated network config and machine-id.
+cloud-init clean --logs --seed --machine-id --configs all 2>/dev/null \
+  || cloud-init clean --logs --seed
+journalctl --rotate >/dev/null 2>&1 || true
+journalctl --vacuum-time=1s >/dev/null 2>&1 || true

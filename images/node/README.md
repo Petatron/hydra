@@ -79,9 +79,10 @@ Changing the image of a running cluster rolls every machine onto it, the control
 
 ## Build it yourself
 
-On Linux with `libguestfs-tools`, `qemu-utils`, `qemu-system-x86` and `cloud-image-utils`:
+On Linux with `qemu-system-x86`, `qemu-utils`, `cloud-image-utils` and `curl` (KVM strongly
+recommended), no root:
 
 ```bash
-sudo images/node/build.sh out     # root: libguestfs boots the host kernel, which Ubuntu keeps 0600
-images/node/smoke.sh out/*.qcow2  # boots it with no NIC and checks what it carries
+images/node/build.sh out          # boots the cloud image once, runs customize.sh in it via cloud-init
+images/node/smoke.sh out/*.qcow2  # boots the result with no NIC and checks what it carries
 ```

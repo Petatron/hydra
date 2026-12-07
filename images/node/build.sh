@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
 # Builds the Hydra node image (PET-77) from image.env.
 #
-# Needs Linux with libguestfs-tools (virt-customize), qemu-utils and curl, and
-# read access to the host kernel in /boot (libguestfs boots it in its
-# appliance; on Ubuntu run as root, or chmod 0644 /boot/vmlinuz-*).
-#
-# The appliance resolves names with the host's /etc/resolv.conf, so it must name
-# a server the appliance can reach: not a loopback stub such as
-# systemd-resolved's 127.0.0.53 (on such hosts, use /run/systemd/resolve/resolv.conf).
+# Boots the pinned Ubuntu cloud image once in QEMU, with user-mode networking,
+# and runs customize.sh in it through cloud-init; the result, powered off and
+# compressed, is the image. Needs Linux with qemu-system-x86_64, qemu-img,
+# cloud-localds (cloud-image-utils) and curl; uses KVM when /dev/kvm is usable,
+# else TCG (much slower). No root.
 #
 # Usage: images/node/build.sh <output dir>
 # Writes into <output dir>:
@@ -42,30 +40,64 @@ echo "==> fetching $base_url"
 curl -fsSL --retry 5 -o "$work/base.img" "$base_url"
 echo "$UBUNTU_IMAGE_SHA256  $work/base.img" | sha256sum -c -
 
-# Work on a full copy, never on a backing chain: the result must stand alone.
+# A full copy, never a backing chain: the result must stand alone. The extra
+# room is for the packages; cloud-init grows the root filesystem into it, and
+# machines are grown again from the image when they are cloned.
 qemu-img convert -O qcow2 "$work/base.img" "$work/node.qcow2"
-# Room for the packages; machines are resized from the image at clone time.
 qemu-img resize "$work/node.qcow2" 6G
 
-if grep -qE '^nameserver[[:space:]]+127\.' /etc/resolv.conf; then
-  echo "/etc/resolv.conf names a loopback resolver, which the libguestfs appliance cannot reach;" >&2
-  echo "point it at real servers first (e.g. ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf)" >&2
+# The build boot: no user (cloud-init creates none), no SSH, customize.sh
+# reports to the serial console between markers, then the guest powers off.
+cat > "$work/user-data" <<UD
+#cloud-config
+users: []
+ssh_pwauth: false
+write_files:
+  - path: /root/hydra-customize.sh
+    permissions: "0700"
+    encoding: b64
+    content: $(base64 -w0 "$here/customize.sh")
+runcmd:
+  - |
+    exec > /dev/ttyS0 2>&1
+    echo "HYDRA-BUILD-BEGIN"
+    if sh -x /root/hydra-customize.sh '$KUBERNETES_VERSION' '$version'; then
+      echo "HYDRA-PACKAGES-BEGIN"
+      dpkg-query -W -f '\${Package}\t\${Version}\n'
+      echo "HYDRA-PACKAGES-END"
+      echo "HYDRA-BUILD-OK"
+    else
+      echo "HYDRA-BUILD-FAILED"
+    fi
+    rm -f /root/hydra-customize.sh
+    sync
+  - poweroff
+UD
+printf 'instance-id: hydra-node-image-build\nlocal-hostname: hydra-node-image-build\n' > "$work/meta-data"
+cloud-localds "$work/seed.iso" "$work/user-data" "$work/meta-data"
+
+accel=tcg
+if [ -w /dev/kvm ]; then accel=kvm; fi
+echo "==> customizing in a build VM (Kubernetes $KUBERNETES_VERSION, image $version, accel=$accel)"
+timeout 1800 qemu-system-x86_64 \
+  -machine q35,accel="$accel" -cpu max -m 2048 -smp 2 \
+  -drive file="$work/node.qcow2",if=virtio,format=qcow2 \
+  -drive file="$work/seed.iso",if=virtio,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci -display none -serial file:"$work/serial.log" -no-reboot || {
+    echo "build VM failed or timed out; last console lines:" >&2
+    tail -80 "$work/serial.log" >&2 || true
+    exit 1
+  }
+tr -d '\r' < "$work/serial.log" > "$work/console.log"
+
+sed -n '/HYDRA-BUILD-BEGIN/,/HYDRA-PACKAGES-BEGIN/p' "$work/console.log" | tail -40
+if ! grep -q '^HYDRA-BUILD-OK$' "$work/console.log"; then
+  echo "customize.sh did not succeed in the build VM; console:" >&2
+  sed -n '/HYDRA-BUILD-BEGIN/,$p' "$work/console.log" | tail -120 >&2
   exit 1
 fi
-
-echo "==> customizing (Kubernetes $KUBERNETES_VERSION, image $version)"
-export LIBGUESTFS_BACKEND="${LIBGUESTFS_BACKEND:-direct}"
-virt-customize -a "$work/node.qcow2" \
-  --run-command 'growpart /dev/sda 1 && resize2fs /dev/sda1' \
-  --upload "$here/customize.sh:/root/hydra-customize.sh" \
-  --run-command "sh /root/hydra-customize.sh '$KUBERNETES_VERSION' '$version'" \
-  --delete /root/hydra-customize.sh
-
-virt-customize -a "$work/node.qcow2" --no-network \
-  --run-command "dpkg-query -W -f '\${Package}\t\${Version}\n' > /root/hydra-packages.txt"
-virt-copy-out -a "$work/node.qcow2" /root/hydra-packages.txt "$work/"
-virt-customize -a "$work/node.qcow2" --no-network --delete /root/hydra-packages.txt
-mv "$work/hydra-packages.txt" "$out/$name.packages.txt"
+sed -n '/^HYDRA-PACKAGES-BEGIN$/,/^HYDRA-PACKAGES-END$/p' "$work/console.log" \
+  | sed '1d;$d' > "$out/$name.packages.txt"
 
 echo "==> compressing"
 qemu-img convert -c -O qcow2 "$work/node.qcow2" "$out/$name"
