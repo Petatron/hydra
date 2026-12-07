@@ -59,6 +59,10 @@ check-version: ## Fail unless VERSION is well formed and not behind the newest t
 test-version: ## Test hack/version.sh (parsing, tag ordering, bumping, metadata.yaml)
 	bash hack/version_test.sh
 
+.PHONY: test-brew-formula
+test-brew-formula: ## Test hack/brew-formula.sh (the Homebrew formula a release publishes)
+	bash hack/brew-formula_test.sh
+
 .PHONY: e2e
 e2e: ## Bootstrap a kind management cluster, dry-run every example, and apply and prune a cluster (needs Docker)
 	./hack/e2e/run.sh
