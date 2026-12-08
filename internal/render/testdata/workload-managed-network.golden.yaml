@@ -11,7 +11,7 @@ metadata:
 spec:
   storagePool: "vm-pool"
   baseImage:
-    name: "hydra-node-ubuntu-24.04-k8s-v1.35.3.qcow2"
+    name: "hydra-node-ubuntu-24.04-k8s-v1.35.3-1-amd64.qcow2"
   networks:
     - name: "br0"
   # Hydra creates and owns this network; machines get an interface on it in
