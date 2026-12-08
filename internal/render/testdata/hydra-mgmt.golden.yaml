@@ -370,8 +370,15 @@ spec:
       cluster.x-k8s.io/cluster-name: "hydra-mgmt"
       cluster.x-k8s.io/control-plane: ""
   checks:
-    # Ten minutes. With bootstrap: packages a slow package mirror can exceed
-    # it and loop replacements (PET-77); bootstrap: prebaked removes that.
+    # Ten minutes, set against boot times measured on hardware with
+    # bootstrap: prebaked (PET-77, 2026-12-08). A control-plane machine had
+    # its Node 83-172 s after it was created, and the first one of a new
+    # cluster took 258 s, which includes waiting for the CNI. Ten minutes is
+    # more than twice the slowest, so a machine with no Node by then has
+    # failed its bootstrap; the one such machine in 15 joins was replaced here.
+    # With bootstrap: packages, boot time also depends on the package mirror:
+    # during an outage nodes sat in apt for over ten minutes and this check
+    # replaced them in a loop.
     nodeStartupTimeoutSeconds: 600
     # Five minutes absorbs a reboot or a network blip and still replaces a
     # dead machine promptly.
