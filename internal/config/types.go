@@ -159,7 +159,8 @@ type ImageSpec struct {
 	//             (the default; needs the package mirrors to be reachable)
 	//   prebaked  the image already carries them (PET-77): containerd
 	//             configured for the systemd cgroup driver, kubelet, kubeadm
-	//             and kubectl at KubernetesVersion, qemu-guest-agent enabled
+	//             and kubectl at KubernetesVersion, qemu-guest-agent (started by
+	//             udev on the guest-agent channel); see images/node
 	Bootstrap string `json:"bootstrap,omitempty"`
 }
 

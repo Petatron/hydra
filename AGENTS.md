@@ -57,6 +57,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 | `hack/e2e/oidc.sh` | `make e2e-oidc`: kind API server with hydra's rendered authentication config (read back from the KCP by `hack/e2e/authconfig`); in GitHub Actions the job's own OIDC token authenticates through `hydra ci token` |
 | `internal/render/testdata/*.golden.yaml` | expected output for each file in `examples/` |
 | `examples/` | user-facing `hydra.yaml` examples; every one is golden-tested |
+| `images/node/` | the **node image** for `image.bootstrap: prebaked` (PET-77): `image.env` pins the Ubuntu cloud image (serial + SHA256) and the Kubernetes version; `build.sh` boots the cloud image once in QEMU and runs `customize.sh` through cloud-init, which installs what the `packages` bootstrap installs at boot (keep the two in step); `smoke.sh` boots it with no NIC and checks it. `node-image.yml` builds every PR and publishes `node-image/v<k8s>-<rev>` from `main`, never marked latest |
 
 ## Rules specific to this repo
 
