@@ -38,7 +38,12 @@
 # them is its job. The policy, applied first, keeps it from *writing* anything of
 # hydra-mgmt's (dry runs, which plan makes, still pass), from giving a
 # cluster hydra-mgmt's control-plane address, and from creating an addon
-# proxy that selects any cluster but its own.
+# proxy that selects any cluster but its own. Since PET-107 it also holds every
+# Cluster API object CI writes to the shape hydra renders: one of the clusters
+# rendered here, by label and name, in the version hydra writes; references
+# only to that cluster's own objects; no field that reads a Secret but the
+# hypervisor credentials rendered for it; and only the control-plane address
+# its hydra.yaml gives. CI may not relabel or annotate a Namespace.
 ---
 # First, so that an apply stopping part way never leaves the identity below
 # with rights and no policy. The API server takes a moment to enforce a new
@@ -75,6 +80,12 @@ spec:
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["roles", "rolebindings"]
+      # The clusters' Namespaces, which CI may patch (apply applies each
+      # cluster's namespace) but must leave as they are.
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["namespaces"]
   matchConditions:
     - name: hydra-ci-only
       expression: "request.userInfo.username == 'system:serviceaccount:hydra-ci-access:hydra-ci'"
@@ -87,6 +98,10 @@ spec:
     # (spec.network.controlPlaneEndpoint).
     - name: protectedEndpoint
       expression: "'192.168.15.11'"
+    # Its IP addresses: the endpoint when it is one, and the addresses
+    # render was given for a name (hydra ci render --management-address).
+    - name: protectedAddresses
+      expression: "['192.168.15.11']"
     # The clusters, as namespace/name, whose autoscaler CI may write.
     - name: autoscaled
       expression: "['demo/demo']"
@@ -94,15 +109,58 @@ spec:
     # its autoscaled pools.
     - name: scalable
       expression: "{'demo/demo': ['demo-system', 'demo-compute']}"
+    # The clusters CI deploys, as namespace/name; never hydra-mgmt.
+    - name: listed
+      expression: "['demo/demo']"
+    # Each one's control-plane host from its hydra.yaml ('' when the
+    # provider chooses it), and its hypervisor credentials Secret ('' when
+    # none).
+    - name: endpoints
+      expression: "{'demo/demo': ''}"
+    - name: credentials
+      expression: "{'demo/demo': 'demo-libvirt-pki'}"
+    # The version hydra writes each Cluster API group in. The rules below
+    # read reference fields at that version's paths.
+    - name: versions
+      expression: "{'addons.cluster.x-k8s.io': 'v1alpha1', 'bootstrap.cluster.x-k8s.io': 'v1beta2', 'cluster.x-k8s.io': 'v1beta2', 'controlplane.cluster.x-k8s.io': 'v1beta2', 'infrastructure.cluster.x-k8s.io': 'v1alpha1'}"
+    - name: capiKind
+      expression: request.kind.group in variables.versions
     - name: autoscalerKind
       expression: >-
         request.kind.group in ['', 'apps', 'rbac.authorization.k8s.io'] &&
         request.kind.kind in ['ServiceAccount', 'Deployment', 'Role', 'RoleBinding']
-    # The cluster the object written is labelled for ('' when none).
+    # The object written, or on DELETE (where `object` is null) the one
+    # deleted: the rules on an object's identity check it either way.
+    - name: subject
+      expression: "object != null ? object : oldObject"
+    # The cluster that object is labelled for ('' when none).
     - name: cl
       expression: >-
-        object != null && has(object.metadata.labels) && 'hydra.io/cluster' in object.metadata.labels ?
-        object.metadata.labels['hydra.io/cluster'] : ''
+        variables.subject != null && has(variables.subject.metadata.labels) && 'hydra.io/cluster' in variables.subject.metadata.labels ?
+        variables.subject.metadata.labels['hydra.io/cluster'] : ''
+    - name: key
+      expression: "request.namespace + '/' + variables.cl"
+    # The names of other objects that a Cluster API object hydra renders
+    # refers to, read where the version above keeps them.
+    - name: refs
+      expression: >-
+        object == null ? [] : (
+          request.kind.kind == 'Cluster' ? [
+            object.?spec.?infrastructureRef.?name.orValue(''),
+            object.?spec.?controlPlaneRef.?name.orValue('')] :
+          request.kind.kind == 'KubeadmControlPlane' ? [
+            object.?spec.?machineTemplate.?spec.?infrastructureRef.?name.orValue('')] :
+          request.kind.kind == 'MachineDeployment' ? [
+            object.?spec.?template.?spec.?bootstrap.?configRef.?name.orValue(''),
+            object.?spec.?template.?spec.?infrastructureRef.?name.orValue('')] :
+          []).filter(n, n != '')
+    # The kubeadm config a control plane or bootstrap template carries.
+    - name: kubeadmSpec
+      expression: >-
+        object == null ? optional.none() :
+        request.kind.kind == 'KubeadmControlPlane' ? object.?spec.?kubeadmConfigSpec :
+        request.kind.kind == 'KubeadmConfigTemplate' ? object.?spec.?template.?spec :
+        optional.none()
     - name: pod
       expression: "request.kind.kind == 'Deployment' && object != null && has(object.spec.template.spec) ? object.spec.template.spec : null"
     # Objects are the management cluster's by hydra's label, Cluster API's
@@ -111,14 +169,17 @@ spec:
     - name: touchesProtected
       expression: >-
         [object, oldObject].exists(o, o != null && (
-          o.metadata.name == variables.protected ||
-          o.metadata.name.startsWith(variables.protected + '-') ||
+          (has(o.metadata.name) && (
+            o.metadata.name == variables.protected ||
+            o.metadata.name.startsWith(variables.protected + '-'))) ||
           (has(o.metadata.labels) && (
             ('hydra.io/cluster' in o.metadata.labels && o.metadata.labels['hydra.io/cluster'] == variables.protected) ||
             ('cluster.x-k8s.io/cluster-name' in o.metadata.labels && o.metadata.labels['cluster.x-k8s.io/cluster-name'] == variables.protected))) ||
           (has(o.spec) && has(o.spec.clusterName) && o.spec.clusterName == variables.protected)))
   validations:
-    - expression: '!variables.touchesProtected'
+    # A Namespace is checked by its own rule below; one whose name starts
+    # with hydra-mgmt- is not hydra-mgmt's.
+    - expression: "(request.kind.group == '' && request.kind.kind == 'Namespace') || !variables.touchesProtected"
       message: hydra CI may plan hydra-mgmt but never change it; apply hydra-mgmt by hand after an etcd backup
     # A mistaken controlPlaneEndpoint must not be the management cluster's
     # address (kube-vip would contest its API). This catches a mistake, not
@@ -126,9 +187,120 @@ spec:
     # still announce the address on a shared network.
     - expression: >-
         object == null || !has(object.spec) || !has(object.spec.controlPlaneEndpoint) ||
-        !has(object.spec.controlPlaneEndpoint.host) ||
-        object.spec.controlPlaneEndpoint.host != variables.protectedEndpoint
+        !has(object.spec.controlPlaneEndpoint.host) || (
+          object.spec.controlPlaneEndpoint.host != variables.protectedEndpoint &&
+          !(object.spec.controlPlaneEndpoint.host in variables.protectedAddresses))
       message: hydra CI may not give a cluster hydra-mgmt's control-plane address
+    # PET-107. Every Cluster API object CI writes is written in the version
+    # hydra renders: older versions keep references at other paths.
+    - expression: >-
+        !variables.capiKind || request.kind.version == variables.versions[request.kind.group]
+      message: hydra CI may write a Cluster API object only in the version hydra renders it in
+    # Every Cluster API object CI writes, before and after the write, is one
+    # of a cluster rendered here: labelled hydra.io/cluster=<cluster>,
+    # and named <cluster> or <cluster>-<anything>, as hydra names them. An
+    # object of a cluster not rendered here, an unlabelled one, or one with no
+    # name yet (generateName) is refused.
+    - expression: >-
+        !variables.capiKind || [object, oldObject].all(o, o == null || (
+          has(o.metadata.name) && has(o.metadata.labels) && 'hydra.io/cluster' in o.metadata.labels &&
+          (request.namespace + '/' + o.metadata.labels['hydra.io/cluster']) in variables.listed &&
+          (o.metadata.name == o.metadata.labels['hydra.io/cluster'] ||
+           o.metadata.name.startsWith(o.metadata.labels['hydra.io/cluster'] + '-'))))
+      message: hydra CI may write a Cluster API object only of a cluster it deploys, labelled hydra.io/cluster=<cluster> and named <cluster> or <cluster>-*; render CI access with that cluster's hydra.yaml to deploy it
+    # A reference may point only at the object's own cluster's objects, and
+    # never at hydra-mgmt's: a Cluster, control plane or pool pointed at
+    # another cluster's objects would have Cluster API adopt and drive them.
+    - expression: >-
+        !variables.capiKind || object == null || variables.refs.all(n,
+          variables.cl != '' && (n == variables.cl || n.startsWith(variables.cl + '-')) &&
+          n != variables.protected && !n.startsWith(variables.protected + '-'))
+      message: hydra CI may point a Cluster, control plane or MachineDeployment only at its own cluster's objects (named <cluster> or <cluster>-*), never at hydra-mgmt's
+    # The objects Cluster API finds a cluster by are named exactly as hydra
+    # names them, and a Cluster points at exactly those: by prefix alone, a
+    # cluster CI deploys (edge) could adopt the control plane of one it does
+    # not (edge-legacy) that shares its namespace.
+    - expression: >-
+        !variables.capiKind || variables.subject == null || (
+          !(request.kind.kind in ['Cluster', 'HydraCluster']) || variables.subject.metadata.name == variables.cl) && (
+          request.kind.kind != 'KubeadmControlPlane' || variables.subject.metadata.name == variables.cl + '-cp') && (
+          request.kind.kind != 'Cluster' || (
+            variables.subject.?spec.?infrastructureRef.?name.orValue('') == variables.cl &&
+            variables.subject.?spec.?controlPlaneRef.?name.orValue('') == variables.cl + '-cp'))
+      message: hydra CI may name a Cluster and its HydraCluster only <cluster> and its control plane <cluster>-cp, and must point a Cluster at exactly those
+    # Cluster API and the provider find a control plane's or HydraCluster's
+    # Cluster by its owner reference, not by name: an owner reference to
+    # another Cluster would have them drive that cluster (hydra-mgmt's
+    # included) with what CI wrote. Every owner is the object's own cluster's.
+    - expression: >-
+        !variables.capiKind || variables.subject == null || variables.subject.metadata.?ownerReferences.orValue([]).all(r,
+          r.kind == 'Cluster' ? r.name == variables.cl :
+          ((r.name == variables.cl || r.name.startsWith(variables.cl + '-')) &&
+           r.name != variables.protected && !r.name.startsWith(variables.protected + '-')))
+      message: hydra CI may give a Cluster API object only owners of its own cluster
+    # A pool or health check works on the cluster spec.clusterName names, and
+    # Cluster API reads machines' clusters from the cluster-name label: both
+    # name the object's own cluster.
+    - expression: >-
+        !variables.capiKind || variables.subject == null || (
+          (!(request.kind.kind in ['MachineDeployment', 'MachineHealthCheck']) ||
+           variables.subject.?spec.?clusterName.orValue('') == variables.cl) &&
+          variables.subject.metadata.?labels.orValue({}).all(k, k != 'cluster.x-k8s.io/cluster-name' ||
+            variables.subject.metadata.labels[k] == variables.cl))
+      message: hydra CI may give a MachineDeployment or MachineHealthCheck only its own cluster's clusterName and cluster-name label
+    # The provider chooses a managed network's endpoint from its subnet: a
+    # subnet holding hydra-mgmt's address could have it choose that.
+    - expression: >-
+        request.kind.kind != 'HydraCluster' || object == null ||
+        !isCIDR(object.?spec.?managedNetwork.?subnet.orValue('')) ||
+        variables.protectedAddresses.all(a, !cidr(object.spec.managedNetwork.subnet).containsIP(ip(a)))
+      message: hydra CI may not give a HydraCluster a managed network holding hydra-mgmt's address
+    # Fields that read a Secret, which hydra never renders: a pool's bootstrap
+    # data Secret, a kubeadm file's or user's Secret source, external
+    # remediation, a ClusterClass topology, and an addon's registry
+    # credentials or CA. Each would have a controller read a Secret CI names.
+    - expression: >-
+        !variables.capiKind || object == null || (
+          !(request.kind.kind == 'MachineDeployment' && object.?spec.?template.?spec.?bootstrap.?dataSecretName.hasValue()) &&
+          !(request.kind.kind == 'Cluster' && object.?spec.?topology.hasValue()) &&
+          !(request.kind.kind == 'MachineHealthCheck' && object.?spec.?remediation.?templateRef.hasValue()) &&
+          !(request.kind.kind == 'HelmChartProxy' && (object.?spec.?credentials.hasValue() || object.?spec.?tlsConfig.?caSecret.hasValue())) &&
+          (!variables.kubeadmSpec.hasValue() || (
+            variables.kubeadmSpec.value().?files.orValue([]).all(f, !has(f.contentFrom)) &&
+            variables.kubeadmSpec.value().?users.orValue([]).all(u, !has(u.passwdFrom)))))
+      message: hydra CI may not set a field hydra never renders that reads a Secret (bootstrap dataSecretName, kubeadm files contentFrom or users passwdFrom, remediation templateRef, topology, addon credentials or tlsConfig.caSecret)
+    # A HydraCluster names exactly the hypervisor credentials Secret its
+    # hydra.yaml gives, the one CI is granted, or none.
+    - expression: >-
+        request.kind.kind != 'HydraCluster' || object == null || !(variables.key in variables.credentials) ||
+        object.?spec.?hypervisor.?credentialsSecretRef.?name.orValue('') == variables.credentials[variables.key]
+      message: hydra CI may give a HydraCluster only the hypervisor credentials Secret its hydra.yaml names
+    # The control-plane address is the one the cluster's hydra.yaml gives. An
+    # address already there is left alone: one the provider chose on a
+    # managed network, and Cluster API's copy of it on the Cluster. Left
+    # empty, it is Cluster API's to copy, or the provider's to choose from a
+    # managed network; a HydraCluster whose hydra.yaml gives an address
+    # carries it, so the provider never chooses another.
+    - expression: >-
+        !variables.capiKind || object == null || (
+          object.?spec.?controlPlaneEndpoint.?host.orValue('') == '' &&
+          !(request.kind.kind == 'HydraCluster' && variables.endpoints[?variables.key].orValue('') != '')) || (
+          variables.key in variables.endpoints && variables.endpoints[variables.key] != '' &&
+          object.?spec.?controlPlaneEndpoint.?host.orValue('') == variables.endpoints[variables.key]) ||
+        (oldObject != null && oldObject.?spec.?controlPlaneEndpoint.?host.orValue('') != '' &&
+          oldObject.spec.controlPlaneEndpoint.host == object.?spec.?controlPlaneEndpoint.?host.orValue(''))
+      message: hydra CI may give a cluster only the control-plane address its hydra.yaml names
+    # CI applies each cluster's Namespace, and changes nothing on it: no
+    # label (pod security admission reads them), annotation, finalizer, owner
+    # or spec.
+    - expression: >-
+        request.kind.group != '' || request.kind.kind != 'Namespace' || oldObject == null || (
+          object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
+          object.metadata.?annotations.orValue({}) == oldObject.metadata.?annotations.orValue({}) &&
+          object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+          object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([]) &&
+          object.?spec.orValue({}) == oldObject.?spec.orValue({}))
+      message: hydra CI may apply a cluster's Namespace but not change its labels, annotations, finalizers, owners or spec
     # An addon proxy selects only its own cluster, the way hydra renders one:
     # exactly one matchLabels entry, keyed cni.hydra.io/cilium or
     # hydra.io/cluster, whose value is the proxy's own hydra.io/cluster label.

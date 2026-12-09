@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -67,6 +68,7 @@ type ciInputs struct {
 	management       string
 	users            []string
 	noServiceAccount bool
+	mgAddresses      []string
 }
 
 func (in *ciInputs) addFlags(c *cobra.Command) {
@@ -74,6 +76,7 @@ func (in *ciInputs) addFlags(c *cobra.Command) {
 	c.Flags().StringVar(&in.management, "management", "", "hydra.yaml of the management cluster: CI may plan it but never change it")
 	c.Flags().StringArrayVar(&in.users, "user", nil, "token user CI authenticates as (usernamePrefix + claim of one of the management cluster's spec.controlPlane.authentication.jwt); repeatable")
 	c.Flags().BoolVar(&in.noServiceAccount, "no-service-account", false, "leave out the ServiceAccount and its long-lived token: CI authenticates as --user only")
+	c.Flags().StringArrayVar(&in.mgAddresses, "management-address", nil, "an IP address of the management cluster, when its controlPlaneEndpoint is a DNS name: the policy refuses a managed network holding one, and init checks they cover what the name resolves to; repeatable")
 }
 
 // render loads the files and renders the access manifest.
@@ -96,7 +99,7 @@ func (in *ciInputs) render() ([]byte, *config.ClusterConfig, []*config.ClusterCo
 		}
 		clusters = append(clusters, c)
 	}
-	out, err := ciaccess.Render(ciaccess.Input{Management: mg, Clusters: clusters, Users: in.users, NoServiceAccount: in.noServiceAccount})
+	out, err := ciaccess.Render(ciaccess.Input{Management: mg, Clusters: clusters, Users: in.users, NoServiceAccount: in.noServiceAccount, ManagementAddresses: in.mgAddresses})
 	return out, mg, clusters, err
 }
 
@@ -359,6 +362,9 @@ func runCIInit(cmd *cobra.Command, in *ciInputs, o *ciInitOptions) error {
 	}
 	ctx, stop := interruptible(cmd)
 	defer stop()
+	if err := checkEndpointAliases(ctx, mg, clusters, in.mgAddresses); err != nil {
+		return err
+	}
 	env, err := readEnvironment(ctx, cmd, o)
 	if err != nil {
 		return err
@@ -904,4 +910,72 @@ func ciChecklist(o *ciInitOptions, in *ciInputs, server string, env *environment
 			"      (render without that --user and apply), or remove the authenticator from the management cluster's hydra.yaml.\n")
 	}
 	return b.String()
+}
+
+// lookupHost resolves a DNS name; tests replace it.
+var lookupHost = net.DefaultResolver.LookupHost
+
+// sameAddr reports whether two strings are the same IP address.
+func sameAddr(a, b string) bool {
+	x, errx := netip.ParseAddr(a)
+	y, erry := netip.ParseAddr(b)
+	return errx == nil && erry == nil && x == y
+}
+
+// checkEndpointAliases refuses a cluster CI deploys whose controlPlaneEndpoint
+// is a DNS name that resolves, from here, to one of the management cluster's
+// addresses. The guard pins each cluster's endpoint to the string its
+// hydra.yaml gives and refuses the management cluster's own, but cannot
+// resolve names: render stays offline, so init checks it. A name that is
+// later pointed elsewhere is DNS's to guard, not hydra's.
+func checkEndpointAliases(ctx context.Context, mg *config.ClusterConfig, clusters []*config.ClusterConfig, given []string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	resolve := func(host string) ([]string, error) {
+		if _, err := netip.ParseAddr(host); err == nil {
+			return []string{host}, nil
+		}
+		addrs, err := lookupHost(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		return addrs, nil
+	}
+	mgHost, _, err := config.SplitEndpoint(mg.Spec.Network.ControlPlaneEndpoint)
+	if err != nil {
+		return fmt.Errorf("the management cluster's controlPlaneEndpoint: %w", err)
+	}
+	mgAddrs, err := resolve(mgHost)
+	if err != nil {
+		return fmt.Errorf("resolving the management cluster's controlPlaneEndpoint %s: %w. Nothing was applied", mgHost, err)
+	}
+	if _, err := netip.ParseAddr(mgHost); err != nil {
+		// The policy holds the addresses render was given for the name:
+		// each one the name resolves to must be among them.
+		for _, a := range mgAddrs {
+			if !slices.ContainsFunc(given, func(g string) bool { return sameAddr(g, a) }) {
+				return fmt.Errorf("the management cluster's controlPlaneEndpoint %s resolves to %s, which is not among --management-address %v: the policy would not refuse a managed network holding it. Nothing was applied", mgHost, a, given)
+			}
+		}
+	}
+	for _, c := range clusters {
+		ep := c.Spec.Network.ControlPlaneEndpoint
+		if c.Metadata.Name == mg.Metadata.Name || ep == "" {
+			continue // a managed network's subnet is render's and the guard's to check
+		}
+		host, _, err := config.SplitEndpoint(ep)
+		if err != nil {
+			return fmt.Errorf("cluster %s: spec.network.controlPlaneEndpoint: %w", c.Metadata.Name, err)
+		}
+		addrs, err := resolve(host)
+		if err != nil {
+			return fmt.Errorf("cluster %s: resolving its controlPlaneEndpoint %s: %w. init checks it is not the management cluster's address; nothing was applied", c.Metadata.Name, host, err)
+		}
+		for _, a := range addrs {
+			if slices.ContainsFunc(mgAddrs, func(m string) bool { return sameAddr(m, a) }) {
+				return fmt.Errorf("cluster %s: its controlPlaneEndpoint %s resolves to %s, the management cluster's address: kube-vip would contest the management API. Nothing was applied", c.Metadata.Name, host, a)
+			}
+		}
+	}
+	return nil
 }

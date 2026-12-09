@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"reflect"
 	"regexp"
 	"slices"
@@ -67,6 +68,11 @@ type Input struct {
 	// Left out, CI gets no rights in the management cluster's namespace unless
 	// another cluster lives there.
 	Clusters []*config.ClusterConfig
+	// ManagementAddresses are the management cluster's IP addresses when
+	// its controlPlaneEndpoint is a DNS name, which render cannot resolve.
+	// The policy refuses a managed network holding any of them; init checks
+	// they cover what the name resolves to. An IP endpoint is its own.
+	ManagementAddresses []string
 }
 
 var (
@@ -98,6 +104,9 @@ type data struct {
 	BindServiceAccount bool
 	Protected          string
 	ProtectedEndpoint  string
+	// ProtectedAddresses are the management cluster's IP addresses: its
+	// endpoint when that is one, and Input.ManagementAddresses.
+	ProtectedAddresses []string
 	Namespaces         []namespace
 	NamespaceNames     []string
 	// Autoscaled are the clusters, as namespace/name, whose autoscaler CI
@@ -126,6 +135,35 @@ type data struct {
 	// Scalable is a CEL map literal: for each cluster in Autoscaled, the
 	// MachineDeployments its autoscaler may scale.
 	Scalable string
+	// Listed are the clusters CI deploys, as namespace/name, the management
+	// cluster never among them (PET-107): every Cluster API object CI writes
+	// must be one of theirs.
+	Listed []string
+	// Endpoints is a CEL map literal: for each cluster in Listed, the host of
+	// its spec.network.controlPlaneEndpoint, or '' when hydra.yaml names none
+	// (on a managed network the provider chooses it).
+	Endpoints string
+	// Credentials is a CEL map literal: for each cluster in Listed, the
+	// hypervisor credentials Secret its HydraCluster names, or ''.
+	Credentials string
+	// Versions is a CEL map literal: for each Cluster API group, the only
+	// version CI may write it in, the one hydra renders.
+	Versions string
+}
+
+// capiVersion is the version of Cluster API's own groups hydra renders.
+const capiVersion = "v1beta2"
+
+// APIVersions are the versions hydra renders each Cluster API group in, and
+// the only ones the policy lets CI write: the reference fields it checks sit
+// at other paths in other versions. A test keeps this equal to render's
+// output.
+var APIVersions = map[string]string{
+	"cluster.x-k8s.io":                capiVersion,
+	"controlplane.cluster.x-k8s.io":   capiVersion,
+	"bootstrap.cluster.x-k8s.io":      capiVersion,
+	"infrastructure.cluster.x-k8s.io": "v1alpha1",
+	"addons.cluster.x-k8s.io":         "v1alpha1",
 }
 
 // Render returns the access manifest for in, or why it cannot be rendered.
@@ -158,6 +196,10 @@ func build(in Input) (*data, error) {
 	if len(in.Clusters) == 0 {
 		return nil, errors.New("no clusters: give the hydra.yaml of every cluster CI deploys")
 	}
+	addrs, err := protectedAddresses(endpoint, in.ManagementAddresses)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkUsers(in); err != nil {
 		return nil, err
 	}
@@ -170,7 +212,8 @@ func build(in Input) (*data, error) {
 	// is what authorizes plan's dry runs, and nothing else needs it.
 	secrets := map[string][]string{}
 	autoscalers := map[string][]string{}
-	var autoscaled []string
+	var autoscaled, listed []string
+	endpoints, credentials := map[string]string{}, map[string]string{}
 	scalable := map[string][]string{}
 	seen := map[string]string{}
 	planned := false
@@ -204,10 +247,11 @@ func build(in Input) (*data, error) {
 		if strings.HasPrefix(name, mg.Metadata.Name+"-") {
 			return nil, fmt.Errorf("cluster %s: names starting %q are the management cluster's to the policy (pre-hydra objects carry no label), so CI could never apply it; rename the cluster", name, mg.Metadata.Name+"-")
 		}
-		if ep := c.Spec.Network.ControlPlaneEndpoint; ep != "" {
-			if host, _, err := config.SplitEndpoint(ep); err == nil && host == endpoint {
-				return nil, fmt.Errorf("cluster %s: its controlPlaneEndpoint %s is the management cluster's address; the policy refuses it, and kube-vip would contest the management API", name, host)
-			}
+		key := ns + "/" + name
+		listed = append(listed, key)
+		endpoints[key], credentials[key] = "", ""
+		if endpoints[key], err = workloadHost(c, endpoint, addrs); err != nil {
+			return nil, err
 		}
 		s := append(secrets[ns], name+"-kubeconfig")
 		if h := c.Spec.Hypervisor; h != nil && h.CredentialsSecretName != "" {
@@ -215,6 +259,7 @@ func build(in Input) (*data, error) {
 				return nil, err
 			}
 			s = append(s, h.CredentialsSecretName)
+			credentials[key] = h.CredentialsSecretName
 		}
 		secrets[ns] = s
 		if c.Spec.RunsAutoscaler() {
@@ -238,7 +283,9 @@ func build(in Input) (*data, error) {
 		Users:              slices.Sorted(slices.Values(in.Users)),
 		Protected:          mg.Metadata.Name,
 		ProtectedEndpoint:  endpoint,
+		ProtectedAddresses: addrs,
 		Autoscaled:         slices.Sorted(slices.Values(autoscaled)),
+		Listed:             slices.Sorted(slices.Values(listed)),
 		MachinePolicy:      strings.TrimPrefix(string(render.MachinePolicy()), "---\n"),
 		MachinePolicyName:  render.MachinePolicyName,
 		AutoscalerSuffix:   config.AutoscalerSuffix,
@@ -256,6 +303,9 @@ func build(in Input) (*data, error) {
 	if d.AutoscalerArgs, err = autoscalerArgs(); err != nil {
 		return nil, err
 	}
+	if err := d.setClusterMaps(endpoints, credentials); err != nil {
+		return nil, err
+	}
 	for ns, s := range secrets {
 		slices.Sort(s)
 		a := slices.Sorted(slices.Values(autoscalers[ns]))
@@ -269,6 +319,55 @@ func build(in Input) (*data, error) {
 	}
 	d.Usernames = append(d.Usernames, d.Users...)
 	return d, nil
+}
+
+// protectedAddresses are the management cluster's IP addresses: its
+// endpoint host when that is an IP, and the addresses given for it, sorted
+// and without repeats. A name with none given is refused.
+func protectedAddresses(endpoint string, given []string) ([]string, error) {
+	var out []string
+	if a, err := netip.ParseAddr(endpoint); err == nil {
+		out = append(out, a.String())
+	}
+	for _, g := range given {
+		a, err := netip.ParseAddr(g)
+		if err != nil {
+			return nil, fmt.Errorf("management address %q is not an IP address", g)
+		}
+		out = append(out, a.String())
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("the management cluster's controlPlaneEndpoint %s is a DNS name, which render cannot resolve: give its IP addresses with --management-address, so the policy refuses them as a cluster's address or in a managed network (init checks they cover what the name resolves to)", endpoint)
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+// workloadHost is the host of c's controlPlaneEndpoint, or "" when its
+// hydra.yaml names none, refusing the management cluster's address: its
+// endpoint host mgHost, or one of its IP addresses addrs.
+func workloadHost(c *config.ClusterConfig, mgHost string, addrs []string) (string, error) {
+	ep := c.Spec.Network.ControlPlaneEndpoint
+	if m := c.Spec.Network.ManagedNetwork; m != nil {
+		if p, err := netip.ParsePrefix(m.Subnet); err == nil {
+			for _, s := range addrs {
+				if p.Contains(netip.MustParseAddr(s)) {
+					return "", fmt.Errorf("cluster %s: its managed network %s holds the management cluster's address %s; the policy refuses it, since the provider could choose that address", c.Metadata.Name, m.Subnet, s)
+				}
+			}
+		}
+	}
+	if ep == "" {
+		return "", nil
+	}
+	host, _, err := config.SplitEndpoint(ep)
+	if err != nil {
+		return "", fmt.Errorf("cluster %s: spec.network.controlPlaneEndpoint: %w", c.Metadata.Name, err)
+	}
+	if host == mgHost || slices.Contains(addrs, host) {
+		return "", fmt.Errorf("cluster %s: its controlPlaneEndpoint %s is the management cluster's address; the policy refuses it, and kube-vip would contest the management API", c.Metadata.Name, host)
+	}
+	return host, nil
 }
 
 // checkAutoscalerPrefixes refuses a cluster hydra runs the autoscaler for
@@ -401,6 +500,37 @@ func celMap(m map[string][]string) (string, error) {
 			return "", err
 		}
 		v, err := celList(m[k])
+		if err != nil {
+			return "", err
+		}
+		entries = append(entries, key+": "+v)
+	}
+	return "{" + strings.Join(entries, ", ") + "}", nil
+}
+
+// setClusterMaps writes the policy's per-cluster endpoint and credentials
+// maps and its version map.
+func (d *data) setClusterMaps(endpoints, credentials map[string]string) error {
+	var err error
+	if d.Endpoints, err = celStringMap(endpoints); err != nil {
+		return err
+	}
+	if d.Credentials, err = celStringMap(credentials); err != nil {
+		return err
+	}
+	d.Versions, err = celStringMap(APIVersions)
+	return err
+}
+
+// celStringMap is a CEL map literal from string to string, in key order.
+func celStringMap(m map[string]string) (string, error) {
+	entries := make([]string, 0, len(m))
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		key, err := celString(k)
+		if err != nil {
+			return "", err
+		}
+		v, err := celString(m[k])
 		if err != nil {
 			return "", err
 		}

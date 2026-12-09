@@ -13,7 +13,12 @@
 #   4. dropping the CNI (cni: external) is refused by plan and apply, even
 #      with --allow-remove, and the Cilium proxy and the Cluster's CNI label
 #      stay;
-#   5. the bootstrap cluster is deleted, whatever happened.
+#   5. as the CI deploy's identity (`hydra ci render`, a ServiceAccount
+#      token), hydra's own plan and apply pass hydra-ci-guard, and the guard
+#      refuses each write PET-107 closes: references out of the cluster, a
+#      Secret hydra never names, objects of clusters render was not given,
+#      another control-plane address, and Namespace label or annotation edits;
+#   6. the bootstrap cluster is deleted, whatever happened.
 #
 # Needs Docker (or Podman/nerdctl), kubectl, openssl and Go. Run from the repo
 # root: ./hack/e2e/run.sh
@@ -367,5 +372,122 @@ expect helmchartproxy "$name-cilium" live
 kubectl get cluster -n "$ns" "$name" -o 'jsonpath={.metadata.labels.cni\.hydra\.io/cilium}' >"$work/label.out"
 [ "$(cat "$work/label.out")" = "$name" ] || { echo "FAIL: the Cluster lost its CNI label" >&2; exit 1; }
 echo "    Cluster $ns/$name keeps cni.hydra.io/cilium=$name"
+
+# --- the CI deploy's identity (PET-107) -------------------------------------
+
+echo "--- CI access: hydra's own plan and apply pass the guard as CI"
+"$hydra" ci render --management "$root/examples/hydra-mgmt.yaml" -f "$cfg" >"$work/access.yaml"
+run ci-access kubectl apply -f "$work/access.yaml"
+# The API server takes a moment to enforce a new policy.
+sleep 10
+# CI's kubeconfig: this cluster, authenticated as the CI ServiceAccount by a
+# short-lived token (never printed).
+cikc="$work/ci.kubeconfig"
+cp "$kubeconfig" "$cikc"
+kubectl create token hydra-ci -n hydra-ci-access --duration=1h >"$work/ci.token"
+kubectl --kubeconfig "$cikc" config set-credentials hydra-ci --token="$(cat "$work/ci.token")" >/dev/null
+kubectl --kubeconfig "$cikc" config set-context --current --user=hydra-ci >/dev/null
+run ci-whoami kubectl --kubeconfig "$cikc" auth whoami -o 'jsonpath={.status.userInfo.username}'
+says ci-whoami system:serviceaccount:hydra-ci-access:hydra-ci
+as_ci() { kubectl --kubeconfig "$cikc" "$@"; }
+
+run ci-plan "$hydra" cluster plan -f "$full" --management-kubeconfig "$cikc"
+run ci-apply "$hydra" cluster apply -f "$full" --wait=false --management-kubeconfig "$cikc"
+expect machinedeployment "$name-extra" live
+# Addons pruned earlier stay Terminating (CAAPH has no cluster to uninstall
+# from), so CI's prune is checked on a superseded template instead.
+cat >"$work/stale2.yaml" <<YAML
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: HydraMachineTemplate
+metadata:
+  name: $name-cp-stale2
+  namespace: $ns
+  labels:
+    hydra.io/cluster: $name
+spec:
+  template:
+    spec:
+      vcpus: 2
+      memory: 4Gi
+      diskSize: 20Gi
+YAML
+run stale2 kubectl apply -f "$work/stale2.yaml"
+expect hydramachinetemplate "$name-cp-stale2" live
+# CI prunes addons and templates; deleting a pool (its machines) is left to
+# a person, so CI's Role holds no delete on MachineDeployments.
+run ci-prune "$hydra" cluster apply -f "$cfg" --wait=false --management-kubeconfig "$cikc" --allow-remove=podinfo-oci
+expect hydramachinetemplate "$name-cp-stale2" gone
+says ci-prune "needs --prune-pools=extra"
+
+# guarded NAME CMD...: CMD, run as CI, is refused by hydra-ci-guard (not by
+# RBAC or a schema).
+guarded() {
+  refused "$@"
+  says "$1" hydra-ci-guard
+}
+
+echo "--- the guard refuses each PET-107 gap, as CI"
+# Gap 1: references out of the cluster, and Secrets hydra never names.
+guarded gap1-ref as_ci patch cluster -n "$ns" "$name" --type merge -p '{"spec":{"controlPlaneRef":{"name":"hydra-mgmt-cp"}}}'
+guarded gap1-file as_ci patch kubeadmcontrolplane -n "$ns" "$name-cp" --type merge \
+  -p '{"spec":{"kubeadmConfigSpec":{"files":[{"path":"/x","contentFrom":{"secret":{"name":"hydra-mgmt-ca","key":"tls.key"}}}]}}}'
+guarded gap1-creds as_ci patch hydracluster -n "$ns" "$name" --type merge -p "{\"spec\":{\"hypervisor\":{\"credentialsSecretRef\":{\"name\":\"$name-kubeconfig\"}}}}"
+# Gap 3: objects of clusters render was not given, named apart from their
+# label, or unlabelled. A generateName Cluster is named by the API server
+# before admission, and a Cluster may be named only <cluster>.
+cat >"$work/evil.yaml" <<YAML
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: Cluster
+metadata:
+  name: evil
+  namespace: $ns
+  labels:
+    hydra.io/cluster: $name
+spec:
+  controlPlaneRef:
+    apiGroup: controlplane.cluster.x-k8s.io
+    kind: KubeadmControlPlane
+    name: hydra-mgmt-cp
+YAML
+guarded gap3-name as_ci create -f "$work/evil.yaml"
+# A dry run (what plan sends) still passes.
+run gap3-dry-run as_ci create --dry-run=server -f "$work/evil.yaml"
+sed "s/^    hydra.io\/cluster: $name\$/    hydra.io\/cluster: evil/" "$work/evil.yaml" >"$work/unlisted.yaml"
+grep -q '^    hydra.io/cluster: evil$' "$work/unlisted.yaml"
+guarded gap3-unlisted as_ci create -f "$work/unlisted.yaml"
+sed "s/^  name: evil\$/  generateName: $name-/" "$work/evil.yaml" >"$work/generate.yaml"
+grep -q "^  generateName: $name-\$" "$work/generate.yaml"
+guarded gap3-generate as_ci create -f "$work/generate.yaml"
+cat >"$work/leftover.yaml" <<YAML
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: HydraMachineTemplate
+metadata:
+  name: $name-leftover
+  namespace: $ns
+spec:
+  template:
+    spec:
+      vcpus: 2
+      memory: 4Gi
+      diskSize: 20Gi
+YAML
+run leftover kubectl apply -f "$work/leftover.yaml"
+guarded gap3-leftover as_ci delete hydramachinetemplate -n "$ns" "$name-leftover"
+expect hydramachinetemplate "$name-leftover" live
+# Gap 4: another control-plane address. The provider already holds a set
+# host immutable, so this is refused before the guard sees it; the guard's
+# own rule (no address but hydra.yaml's, none on a managed network) is
+# unit-tested in internal/ciaccess.
+refused gap4-endpoint as_ci patch hydracluster -n "$ns" "$name" --type merge -p '{"spec":{"controlPlaneEndpoint":{"host":"10.123.0.99"}}}'
+# Owned by another Cluster: Cluster API finds a control plane's cluster by
+# its owner reference.
+guarded gap1-owner as_ci patch kubeadmcontrolplane -n "$ns" "$name-cp" --type merge \
+  -p '{"metadata":{"ownerReferences":[{"apiVersion":"cluster.x-k8s.io/v1beta2","kind":"Cluster","name":"hydra-mgmt","uid":"00000000-0000-0000-0000-000000000000"}]}}'
+# Gap 2: the namespace's labels and annotations.
+guarded gap2-label as_ci label namespace "$ns" pod-security.kubernetes.io/enforce=privileged
+guarded gap2-annotation as_ci annotate namespace "$ns" hydra.io/e2e=x
+
+echo "--- hydra's apply as CI still passes afterwards"
+run ci-reapply "$hydra" cluster apply -f "$cfg" --wait=false --management-kubeconfig "$cikc"
 
 echo "--- e2e passed"
