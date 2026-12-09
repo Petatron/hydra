@@ -135,6 +135,16 @@ func TestGuardRefusesManagedNetworkHoldingANamedManagementAddress(t *testing.T) 
 	if _, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{demo}}); err == nil || !strings.Contains(err.Error(), "--management-address") {
 		t.Fatalf("render without the name's addresses: want a refusal, got %v", err)
 	}
+	// A fixed-endpoint cluster needs them too: its endpoint may be the
+	// name's address written as an IP.
+	vip := workload(t, "vip", "vip", "")
+	vip.Spec.Network.ControlPlaneEndpoint = "192.168.15.11"
+	if _, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{vip}}); err == nil || !strings.Contains(err.Error(), "--management-address") {
+		t.Fatalf("render of a fixed endpoint without the name's addresses: want a refusal, got %v", err)
+	}
+	if _, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{vip}, ManagementAddresses: []string{"192.168.15.11"}}); err == nil || !strings.Contains(err.Error(), "is the management cluster's address") {
+		t.Fatalf("render of the name's address as an endpoint: want a refusal, got %v", err)
+	}
 	if _, err := Render(Input{Management: mg, Clusters: []*config.ClusterConfig{demo}, ManagementAddresses: []string{"192.168.70.4"}}); err == nil || !strings.Contains(err.Error(), "holds the management cluster's address 192.168.70.4") {
 		t.Fatalf("render of a subnet holding a given address: want a refusal, got %v", err)
 	}
@@ -184,7 +194,7 @@ func TestGuardRefusesPrefixOfUnlistedCluster(t *testing.T) {
 	g, r := guardFixture(t)
 	old := pick(t, r["demo"], "Cluster", "demo")
 	upd := set(t, runtime.DeepCopyJSON(old), "demo-legacy-cp", "spec", "controlPlaneRef", "name")
-	g.mustRefuse(t, "Cluster demo -> demo-legacy-cp", request{op: admission.Update, obj: upd, old: old}, "point a Cluster only at those")
+	g.mustRefuse(t, "Cluster demo -> demo-legacy-cp", request{op: admission.Update, obj: upd, old: old}, "point a Cluster at exactly those")
 }
 
 // Found in review: on DELETE `object` is null, and the identity rules read
@@ -194,7 +204,7 @@ func TestGuardChecksTheDeletedObject(t *testing.T) {
 	g, objs := sameNSFixture(t)
 	kcp := pick(t, objs, "KubeadmControlPlane", "wl0-cp")
 	set(t, kcp, "wl0-legacy-cp", "metadata", "name")
-	g.mustRefuse(t, "delete a KCP not named wl0-cp", request{op: admission.Delete, old: kcp}, "point a Cluster only at those")
+	g.mustRefuse(t, "delete a KCP not named wl0-cp", request{op: admission.Delete, old: kcp}, "point a Cluster at exactly those")
 	g2, r := guardFixture(t)
 	demo := r["demo"]
 	tpl := pick(t, demo, "KubeadmConfigTemplate", "demo-")
@@ -206,4 +216,17 @@ func TestGuardChecksTheDeletedObject(t *testing.T) {
 	// Prune deletes hydra's own stale templates.
 	g2.mustAdmit(t, "delete demo's own template", request{op: admission.Delete, old: pick(t, demo, "KubeadmConfigTemplate", "demo-")})
 	g2.mustAdmit(t, "delete demo's own machine template", request{op: admission.Delete, old: pick(t, demo, "HydraMachineTemplate", "demo-")})
+}
+
+// Found in review: a Cluster with no infrastructureRef or controlPlaneRef
+// passed the exact-reference rule. Cluster API refuses removing one, not
+// creating a Cluster without it; hydra always renders both.
+func TestGuardRefusesAClusterMissingAReference(t *testing.T) {
+	g, r := guardFixture(t)
+	for _, ref := range []string{"infrastructureRef", "controlPlaneRef"} {
+		c := pick(t, r["demo"], "Cluster", "demo")
+		unstructuredDelete(c, "spec", ref)
+		g.mustRefuse(t, "Cluster demo without "+ref, request{op: admission.Create, obj: c}, "point a Cluster at exactly those")
+	}
+	g.mustAdmit(t, "Cluster demo as rendered", request{op: admission.Create, obj: pick(t, r["demo"], "Cluster", "demo")})
 }

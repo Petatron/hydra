@@ -323,7 +323,7 @@ func build(in Input) (*data, error) {
 
 // protectedAddresses are the management cluster's IP addresses: its
 // endpoint host when that is an IP, and the addresses given for it, sorted
-// and without repeats.
+// and without repeats. A name with none given is refused.
 func protectedAddresses(endpoint string, given []string) ([]string, error) {
 	var out []string
 	if a, err := netip.ParseAddr(endpoint); err == nil {
@@ -336,6 +336,9 @@ func protectedAddresses(endpoint string, given []string) ([]string, error) {
 		}
 		out = append(out, a.String())
 	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("the management cluster's controlPlaneEndpoint %s is a DNS name, which render cannot resolve: give its IP addresses with --management-address, so the policy refuses them as a cluster's address or in a managed network (init checks they cover what the name resolves to)", endpoint)
+	}
 	slices.Sort(out)
 	return slices.Compact(out), nil
 }
@@ -346,9 +349,6 @@ func protectedAddresses(endpoint string, given []string) ([]string, error) {
 func workloadHost(c *config.ClusterConfig, mgHost string, addrs []string) (string, error) {
 	ep := c.Spec.Network.ControlPlaneEndpoint
 	if m := c.Spec.Network.ManagedNetwork; m != nil {
-		if ep == "" && len(addrs) == 0 {
-			return "", fmt.Errorf("cluster %s: the provider chooses its control-plane address from managed network %s, and the management cluster's endpoint %s is a name the policy cannot compare a subnet to: give its IP addresses with --management-address", c.Metadata.Name, m.Subnet, mgHost)
-		}
 		if p, err := netip.ParsePrefix(m.Subnet); err == nil {
 			for _, s := range addrs {
 				if p.Contains(netip.MustParseAddr(s)) {

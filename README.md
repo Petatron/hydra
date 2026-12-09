@@ -763,7 +763,7 @@ and after the write:
   must carry it, so the provider never chooses another. A managed network may not hold the
   management cluster's address, since the provider chooses the endpoint from it. When the
   management cluster's endpoint is a DNS name, give its IP addresses with
-  `--management-address` (render refuses a managed-network cluster without them, and `init`
+  `--management-address` (render refuses a name without them, and `init`
   checks they cover what the name resolves to). `init` also resolves workload endpoints that are
   DNS names, and refuses one that resolves to the management cluster's address.
 - **Namespaces are applied, not changed.** CI may not change a Namespace's labels, annotations,

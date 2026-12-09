@@ -225,9 +225,9 @@ spec:
           !(request.kind.kind in ['Cluster', 'HydraCluster']) || variables.subject.metadata.name == variables.cl) && (
           request.kind.kind != 'KubeadmControlPlane' || variables.subject.metadata.name == variables.cl + '-cp') && (
           request.kind.kind != 'Cluster' || (
-            variables.subject.?spec.?infrastructureRef.?name.orValue(variables.cl) == variables.cl &&
-            variables.subject.?spec.?controlPlaneRef.?name.orValue(variables.cl + '-cp') == variables.cl + '-cp'))
-      message: hydra CI may name a Cluster and its HydraCluster only <cluster> and its control plane <cluster>-cp, and point a Cluster only at those
+            variables.subject.?spec.?infrastructureRef.?name.orValue('') == variables.cl &&
+            variables.subject.?spec.?controlPlaneRef.?name.orValue('') == variables.cl + '-cp'))
+      message: hydra CI may name a Cluster and its HydraCluster only <cluster> and its control plane <cluster>-cp, and must point a Cluster at exactly those
     # Cluster API and the provider find a control plane's or HydraCluster's
     # Cluster by its owner reference, not by name: an owner reference to
     # another Cluster would have them drive that cluster (hydra-mgmt's
