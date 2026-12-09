@@ -759,9 +759,13 @@ and after the write:
 - **Only the versions hydra writes**, since the fields above sit at other paths in other versions.
 - **The control-plane address is the one `hydra.yaml` gives.** On a managed network, where the
   provider chooses it, CI may not set one; an address already there is left alone, which also
-  admits Cluster API's copy on the Cluster. A managed network may not hold the management
-  cluster's address, since the provider chooses the endpoint from it. `init` resolves endpoints
-  that are DNS names and refuses one that resolves to the management cluster's address.
+  admits Cluster API's copy on the Cluster; a HydraCluster whose `hydra.yaml` gives an address
+  must carry it, so the provider never chooses another. A managed network may not hold the
+  management cluster's address, since the provider chooses the endpoint from it. When the
+  management cluster's endpoint is a DNS name, give its IP addresses with
+  `--management-address` (render refuses a managed-network cluster without them, and `init`
+  checks they cover what the name resolves to). `init` also resolves workload endpoints that are
+  DNS names, and refuses one that resolves to the management cluster's address.
 - **Namespaces are applied, not changed.** CI may not change a Namespace's labels, annotations,
   finalizers, owners or spec, so it cannot relax pod security admission there.
 

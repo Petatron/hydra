@@ -98,6 +98,10 @@ spec:
     # (spec.network.controlPlaneEndpoint).
     - name: protectedEndpoint
       expression: "'192.168.15.11'"
+    # Its IP addresses: the endpoint when it is one, and the addresses
+    # render was given for a name (hydra ci render --management-address).
+    - name: protectedAddresses
+      expression: "['192.168.15.11']"
     # The clusters, as namespace/name, whose autoscaler CI may write.
     - name: autoscaled
       expression: "['demo/demo']"
@@ -179,8 +183,9 @@ spec:
     # still announce the address on a shared network.
     - expression: >-
         object == null || !has(object.spec) || !has(object.spec.controlPlaneEndpoint) ||
-        !has(object.spec.controlPlaneEndpoint.host) ||
-        object.spec.controlPlaneEndpoint.host != variables.protectedEndpoint
+        !has(object.spec.controlPlaneEndpoint.host) || (
+          object.spec.controlPlaneEndpoint.host != variables.protectedEndpoint &&
+          !(object.spec.controlPlaneEndpoint.host in variables.protectedAddresses))
       message: hydra CI may not give a cluster hydra-mgmt's control-plane address
     # PET-107. Every Cluster API object CI writes is written in the version
     # hydra renders: older versions keep references at other paths.
@@ -242,9 +247,9 @@ spec:
     # The provider chooses a managed network's endpoint from its subnet: a
     # subnet holding hydra-mgmt's address could have it choose that.
     - expression: >-
-        request.kind.kind != 'HydraCluster' || object == null || !isIP(variables.protectedEndpoint) || (
-          !isCIDR(object.?spec.?managedNetwork.?subnet.orValue('')) ||
-          !cidr(object.spec.managedNetwork.subnet).containsIP(ip(variables.protectedEndpoint)))
+        request.kind.kind != 'HydraCluster' || object == null ||
+        !isCIDR(object.?spec.?managedNetwork.?subnet.orValue('')) ||
+        variables.protectedAddresses.all(a, !cidr(object.spec.managedNetwork.subnet).containsIP(ip(a)))
       message: hydra CI may not give a HydraCluster a managed network holding hydra-mgmt's address
     # Fields that read a Secret, which hydra never renders: a pool's bootstrap
     # data Secret, a kubeadm file's or user's Secret source, external
@@ -268,12 +273,18 @@ spec:
       message: hydra CI may give a HydraCluster only the hypervisor credentials Secret its hydra.yaml names
     # The control-plane address is the one the cluster's hydra.yaml gives. An
     # address already there is left alone: one the provider chose on a
-    # managed network, and Cluster API's copy of it on the Cluster.
+    # managed network, and Cluster API's copy of it on the Cluster. Left
+    # empty, it is Cluster API's to copy, or the provider's to choose from a
+    # managed network; a HydraCluster whose hydra.yaml gives an address
+    # carries it, so the provider never chooses another.
     - expression: >-
-        !variables.capiKind || object == null || object.?spec.?controlPlaneEndpoint.?host.orValue('') == '' || (
+        !variables.capiKind || object == null || (
+          object.?spec.?controlPlaneEndpoint.?host.orValue('') == '' &&
+          !(request.kind.kind == 'HydraCluster' && variables.endpoints[?variables.key].orValue('') != '')) || (
           variables.key in variables.endpoints && variables.endpoints[variables.key] != '' &&
-          object.spec.controlPlaneEndpoint.host == variables.endpoints[variables.key]) ||
-        (oldObject != null && oldObject.?spec.?controlPlaneEndpoint.?host.orValue('') == object.spec.controlPlaneEndpoint.host)
+          object.?spec.?controlPlaneEndpoint.?host.orValue('') == variables.endpoints[variables.key]) ||
+        (oldObject != null && oldObject.?spec.?controlPlaneEndpoint.?host.orValue('') != '' &&
+          oldObject.spec.controlPlaneEndpoint.host == object.?spec.?controlPlaneEndpoint.?host.orValue(''))
       message: hydra CI may give a cluster only the control-plane address its hydra.yaml names
     # CI applies each cluster's Namespace, and changes nothing on it: no
     # label (pod security admission reads them), annotation, finalizer, owner

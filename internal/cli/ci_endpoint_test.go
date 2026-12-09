@@ -44,18 +44,25 @@ func TestCheckEndpointAliases(t *testing.T) {
 		"wl.lab.example":    {"10.0.0.9"},
 	})
 	for _, c := range []struct {
-		name, mgmt, wl, want string
+		name, mgmt, wl string
+		given          []string
+		want           string
 	}{
-		{"an address", "10.0.0.5", "10.0.0.9", ""},
-		{"a name for another address", "10.0.0.5", "wl.lab.example", ""},
-		{"a name for the management address", "10.0.0.5", "alias.lab.example", "resolves to 10.0.0.5, the management cluster's address"},
-		{"both names, one address", "mgmt.lab.example", "alias.lab.example", "resolves to 10.0.0.5"},
-		{"a name that does not resolve", "10.0.0.5", "gone.lab.example", "resolving its controlPlaneEndpoint gone.lab.example"},
-		{"a management name that does not resolve", "gone.lab.example", "10.0.0.9", "resolving the management cluster's controlPlaneEndpoint"},
+		{"an address", "10.0.0.5", "10.0.0.9", nil, ""},
+		{"a name for another address", "10.0.0.5", "wl.lab.example", nil, ""},
+		{"a name for the management address", "10.0.0.5", "alias.lab.example", nil, "resolves to 10.0.0.5, the management cluster's address"},
+		{"both names, one address", "mgmt.lab.example", "alias.lab.example", []string{"10.0.0.5"}, "resolves to 10.0.0.5"},
+		// Found in review: render cannot compare an address to a name.
+		{"an address that is the management name's", "mgmt.lab.example", "10.0.0.5", []string{"10.0.0.5"}, "resolves to 10.0.0.5, the management cluster's address"},
+		{"a management name, its addresses given", "mgmt.lab.example", "10.0.0.9", []string{"10.0.0.5"}, ""},
+		{"a management name, its address not given", "mgmt.lab.example", "10.0.0.9", nil, "resolves to 10.0.0.5, which is not among --management-address"},
+		{"a management name, another address given", "mgmt.lab.example", "10.0.0.9", []string{"10.0.0.6"}, "not among --management-address"},
+		{"a name that does not resolve", "10.0.0.5", "gone.lab.example", nil, "resolving its controlPlaneEndpoint gone.lab.example"},
+		{"a management name that does not resolve", "gone.lab.example", "10.0.0.9", nil, "resolving the management cluster's controlPlaneEndpoint"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			mg := endpointCluster(t, "mgmt", c.mgmt)
-			err := checkEndpointAliases(t.Context(), mg, []*config.ClusterConfig{mg, endpointCluster(t, "wl", c.wl)})
+			err := checkEndpointAliases(t.Context(), mg, []*config.ClusterConfig{mg, endpointCluster(t, "wl", c.wl)}, c.given)
 			switch {
 			case c.want == "" && err != nil:
 				t.Fatalf("refused: %v", err)

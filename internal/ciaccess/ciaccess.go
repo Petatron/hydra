@@ -68,6 +68,11 @@ type Input struct {
 	// Left out, CI gets no rights in the management cluster's namespace unless
 	// another cluster lives there.
 	Clusters []*config.ClusterConfig
+	// ManagementAddresses are the management cluster's IP addresses when
+	// its controlPlaneEndpoint is a DNS name, which render cannot resolve.
+	// The policy refuses a managed network holding any of them; init checks
+	// they cover what the name resolves to. An IP endpoint is its own.
+	ManagementAddresses []string
 }
 
 var (
@@ -99,6 +104,9 @@ type data struct {
 	BindServiceAccount bool
 	Protected          string
 	ProtectedEndpoint  string
+	// ProtectedAddresses are the management cluster's IP addresses: its
+	// endpoint when that is one, and Input.ManagementAddresses.
+	ProtectedAddresses []string
 	Namespaces         []namespace
 	NamespaceNames     []string
 	// Autoscaled are the clusters, as namespace/name, whose autoscaler CI
@@ -188,6 +196,10 @@ func build(in Input) (*data, error) {
 	if len(in.Clusters) == 0 {
 		return nil, errors.New("no clusters: give the hydra.yaml of every cluster CI deploys")
 	}
+	addrs, err := protectedAddresses(endpoint, in.ManagementAddresses)
+	if err != nil {
+		return nil, err
+	}
 	if err := checkUsers(in); err != nil {
 		return nil, err
 	}
@@ -238,7 +250,7 @@ func build(in Input) (*data, error) {
 		key := ns + "/" + name
 		listed = append(listed, key)
 		endpoints[key], credentials[key] = "", ""
-		if endpoints[key], err = workloadHost(c, endpoint); err != nil {
+		if endpoints[key], err = workloadHost(c, endpoint, addrs); err != nil {
 			return nil, err
 		}
 		s := append(secrets[ns], name+"-kubeconfig")
@@ -271,6 +283,7 @@ func build(in Input) (*data, error) {
 		Users:              slices.Sorted(slices.Values(in.Users)),
 		Protected:          mg.Metadata.Name,
 		ProtectedEndpoint:  endpoint,
+		ProtectedAddresses: addrs,
 		Autoscaled:         slices.Sorted(slices.Values(autoscaled)),
 		Listed:             slices.Sorted(slices.Values(listed)),
 		MachinePolicy:      strings.TrimPrefix(string(render.MachinePolicy()), "---\n"),
@@ -308,17 +321,42 @@ func build(in Input) (*data, error) {
 	return d, nil
 }
 
+// protectedAddresses are the management cluster's IP addresses: its
+// endpoint host when that is an IP, and the addresses given for it, sorted
+// and without repeats.
+func protectedAddresses(endpoint string, given []string) ([]string, error) {
+	var out []string
+	if a, err := netip.ParseAddr(endpoint); err == nil {
+		out = append(out, a.String())
+	}
+	for _, g := range given {
+		a, err := netip.ParseAddr(g)
+		if err != nil {
+			return nil, fmt.Errorf("management address %q is not an IP address", g)
+		}
+		out = append(out, a.String())
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
 // workloadHost is the host of c's controlPlaneEndpoint, or "" when its
-// hydra.yaml names none, refusing the management cluster's address mgHost.
-func workloadHost(c *config.ClusterConfig, mgHost string) (string, error) {
+// hydra.yaml names none, refusing the management cluster's address: its
+// endpoint host mgHost, or one of its IP addresses addrs.
+func workloadHost(c *config.ClusterConfig, mgHost string, addrs []string) (string, error) {
+	ep := c.Spec.Network.ControlPlaneEndpoint
 	if m := c.Spec.Network.ManagedNetwork; m != nil {
+		if ep == "" && len(addrs) == 0 {
+			return "", fmt.Errorf("cluster %s: the provider chooses its control-plane address from managed network %s, and the management cluster's endpoint %s is a name the policy cannot compare a subnet to: give its IP addresses with --management-address", c.Metadata.Name, m.Subnet, mgHost)
+		}
 		if p, err := netip.ParsePrefix(m.Subnet); err == nil {
-			if a, err := netip.ParseAddr(mgHost); err == nil && p.Contains(a) {
-				return "", fmt.Errorf("cluster %s: its managed network %s holds the management cluster's address %s; the policy refuses it, since the provider could choose that address", c.Metadata.Name, m.Subnet, mgHost)
+			for _, s := range addrs {
+				if p.Contains(netip.MustParseAddr(s)) {
+					return "", fmt.Errorf("cluster %s: its managed network %s holds the management cluster's address %s; the policy refuses it, since the provider could choose that address", c.Metadata.Name, m.Subnet, s)
+				}
 			}
 		}
 	}
-	ep := c.Spec.Network.ControlPlaneEndpoint
 	if ep == "" {
 		return "", nil
 	}
@@ -326,7 +364,7 @@ func workloadHost(c *config.ClusterConfig, mgHost string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cluster %s: spec.network.controlPlaneEndpoint: %w", c.Metadata.Name, err)
 	}
-	if host == mgHost {
+	if host == mgHost || slices.Contains(addrs, host) {
 		return "", fmt.Errorf("cluster %s: its controlPlaneEndpoint %s is the management cluster's address; the policy refuses it, and kube-vip would contest the management API", c.Metadata.Name, host)
 	}
 	return host, nil
