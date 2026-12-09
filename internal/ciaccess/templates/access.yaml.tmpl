@@ -129,11 +129,15 @@ spec:
       expression: >-
         request.kind.group in ['', 'apps', 'rbac.authorization.k8s.io'] &&
         request.kind.kind in ['ServiceAccount', 'Deployment', 'Role', 'RoleBinding']
-    # The cluster the object written is labelled for ('' when none).
+    # The object written, or on DELETE (where `object` is null) the one
+    # deleted: the rules on an object's identity check it either way.
+    - name: subject
+      expression: "object != null ? object : oldObject"
+    # The cluster that object is labelled for ('' when none).
     - name: cl
       expression: >-
-        object != null && has(object.metadata.labels) && '{{ .ClusterLabelKey }}' in object.metadata.labels ?
-        object.metadata.labels['{{ .ClusterLabelKey }}'] : ''
+        variables.subject != null && has(variables.subject.metadata.labels) && '{{ .ClusterLabelKey }}' in variables.subject.metadata.labels ?
+        variables.subject.metadata.labels['{{ .ClusterLabelKey }}'] : ''
     - name: key
       expression: "request.namespace + '/' + variables.cl"
     # The names of other objects that a Cluster API object hydra renders
@@ -217,19 +221,19 @@ spec:
     # cluster CI deploys (edge) could adopt the control plane of one it does
     # not (edge-legacy) that shares its namespace.
     - expression: >-
-        !variables.capiKind || object == null || (
-          !(request.kind.kind in ['Cluster', 'HydraCluster']) || object.metadata.name == variables.cl) && (
-          request.kind.kind != 'KubeadmControlPlane' || object.metadata.name == variables.cl + '-cp') && (
+        !variables.capiKind || variables.subject == null || (
+          !(request.kind.kind in ['Cluster', 'HydraCluster']) || variables.subject.metadata.name == variables.cl) && (
+          request.kind.kind != 'KubeadmControlPlane' || variables.subject.metadata.name == variables.cl + '-cp') && (
           request.kind.kind != 'Cluster' || (
-            object.?spec.?infrastructureRef.?name.orValue(variables.cl) == variables.cl &&
-            object.?spec.?controlPlaneRef.?name.orValue(variables.cl + '-cp') == variables.cl + '-cp'))
+            variables.subject.?spec.?infrastructureRef.?name.orValue(variables.cl) == variables.cl &&
+            variables.subject.?spec.?controlPlaneRef.?name.orValue(variables.cl + '-cp') == variables.cl + '-cp'))
       message: hydra CI may name a Cluster and its HydraCluster only <cluster> and its control plane <cluster>-cp, and point a Cluster only at those
     # Cluster API and the provider find a control plane's or HydraCluster's
     # Cluster by its owner reference, not by name: an owner reference to
     # another Cluster would have them drive that cluster ({{ .Protected }}'s
     # included) with what CI wrote. Every owner is the object's own cluster's.
     - expression: >-
-        !variables.capiKind || object == null || object.metadata.?ownerReferences.orValue([]).all(r,
+        !variables.capiKind || variables.subject == null || variables.subject.metadata.?ownerReferences.orValue([]).all(r,
           r.kind == 'Cluster' ? r.name == variables.cl :
           ((r.name == variables.cl || r.name.startsWith(variables.cl + '-')) &&
            r.name != variables.protected && !r.name.startsWith(variables.protected + '-')))
@@ -238,11 +242,11 @@ spec:
     # Cluster API reads machines' clusters from the cluster-name label: both
     # name the object's own cluster.
     - expression: >-
-        !variables.capiKind || object == null || (
+        !variables.capiKind || variables.subject == null || (
           (!(request.kind.kind in ['MachineDeployment', 'MachineHealthCheck']) ||
-           object.?spec.?clusterName.orValue('') == variables.cl) &&
-          object.metadata.?labels.orValue({}).all(k, k != 'cluster.x-k8s.io/cluster-name' ||
-            object.metadata.labels[k] == variables.cl))
+           variables.subject.?spec.?clusterName.orValue('') == variables.cl) &&
+          variables.subject.metadata.?labels.orValue({}).all(k, k != 'cluster.x-k8s.io/cluster-name' ||
+            variables.subject.metadata.labels[k] == variables.cl))
       message: hydra CI may give a MachineDeployment or MachineHealthCheck only its own cluster's clusterName and cluster-name label
     # The provider chooses a managed network's endpoint from its subnet: a
     # subnet holding {{ .Protected }}'s address could have it choose that.

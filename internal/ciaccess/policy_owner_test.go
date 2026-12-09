@@ -186,3 +186,24 @@ func TestGuardRefusesPrefixOfUnlistedCluster(t *testing.T) {
 	upd := set(t, runtime.DeepCopyJSON(old), "demo-legacy-cp", "spec", "controlPlaneRef", "name")
 	g.mustRefuse(t, "Cluster demo -> demo-legacy-cp", request{op: admission.Update, obj: upd, old: old}, "point a Cluster only at those")
 }
+
+// Found in review: on DELETE `object` is null, and the identity rules read
+// only it. They read the deleted object now. CI's Role grants delete on
+// templates and addon proxies only; the rules hold should it grant more.
+func TestGuardChecksTheDeletedObject(t *testing.T) {
+	g, objs := sameNSFixture(t)
+	kcp := pick(t, objs, "KubeadmControlPlane", "wl0-cp")
+	set(t, kcp, "wl0-legacy-cp", "metadata", "name")
+	g.mustRefuse(t, "delete a KCP not named wl0-cp", request{op: admission.Delete, old: kcp}, "point a Cluster only at those")
+	g2, r := guardFixture(t)
+	demo := r["demo"]
+	tpl := pick(t, demo, "KubeadmConfigTemplate", "demo-")
+	set(t, tpl, []any{map[string]any{"kind": "Cluster", "name": "hydra-mgmt", "uid": "u"}}, "metadata", "ownerReferences")
+	g2.mustRefuse(t, "delete a template hydra-mgmt owns", request{op: admission.Delete, old: tpl}, "only owners of its own cluster")
+	md := pick(t, demo, "MachineDeployment", "demo-system")
+	set(t, md, "legacy", "spec", "clusterName")
+	g2.mustRefuse(t, "delete a pool of another cluster", request{op: admission.Delete, old: md}, "only its own cluster's clusterName")
+	// Prune deletes hydra's own stale templates.
+	g2.mustAdmit(t, "delete demo's own template", request{op: admission.Delete, old: pick(t, demo, "KubeadmConfigTemplate", "demo-")})
+	g2.mustAdmit(t, "delete demo's own machine template", request{op: admission.Delete, old: pick(t, demo, "HydraMachineTemplate", "demo-")})
+}

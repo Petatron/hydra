@@ -776,6 +776,11 @@ What it still does not cover:
 - **DNS is trusted after `init`.** The policy compares endpoints as written; repointing a name
   later is the DNS operator's to guard.
 - **An address already set is trusted**, whoever set it before the policy.
+- **Objects under a cluster's name are that cluster's.** An admission policy cannot read the
+  object a reference names, so a pool may point at any template named `<cluster>-*` in its
+  namespace, not only one CI wrote. Keep templates you write by hand, especially ones that read a
+  Secret (`files[].contentFrom`, `users[].passwdFrom`), out of the namespaces of clusters CI
+  deploys, or under names no cluster there starts.
 - **Machines are CI's to shape.** A machine template's networks and image URL are its own: CI can
   put a node it roots on any bridge the hypervisor offers, the management cluster's network
   included, or have the image fetched from an address it chooses.
