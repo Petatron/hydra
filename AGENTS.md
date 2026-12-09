@@ -36,6 +36,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 | `hydra ci render` / `ci init` (a CI deploy's management-cluster access, rendered from the clusters' hydra.yaml) | PET-104 | implemented; live on the reference management cluster |
 | `spec.controlPlane.authentication` (OIDC issuers for the API server), `ci render --user`, `ci token` | PET-106 | implemented; kind OIDC e2e in GitHub Actions (live rollout pending) |
 | `spec.autoscaler: hydra` (the cluster's Cluster Autoscaler on the management cluster, fenced by a machine policy and `hydra-ci-guard`), `scaleDown: false` pools, `cluster render --machine-policy` | PET-110 | implemented; proven on hardware (hydra-wl0: Lease takeover, scale-up from zero and scale-down) |
+| `hydra-ci-guard` holds every Cluster API object CI writes to a cluster given with `-f` (label, exact names, references, owners, `clusterName`, version), refuses Secret-reading fields hydra never renders, pins each cluster's endpoint, and keeps Namespaces as they are; `ci init` refuses a DNS endpoint that resolves to the management address | PET-107 | implemented; kind e2e against real Cluster API (CI's own plan/apply/prune pass, each gap refused); live rollout pending |
 
 ## Layout
 

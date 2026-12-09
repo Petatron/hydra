@@ -737,23 +737,48 @@ during long waits.
 - the user gets exactly the rights render binds;
 - a token for another audience is refused.
 
-What the policy does not cover (the same as the hand-kept policy it replaces, tracked as
-follow-ups):
+What the policy holds every Cluster API object CI writes to (PET-107). It checks each object before
+and after the write:
 
-- **Protection goes by name and label.** CI may still really create, in the management cluster's
-  namespace, objects whose references point at the management cluster's objects. An example is a
-  Cluster whose `controlPlaneRef` names the management cluster's control plane.
-- **The namespace can be patched.** CI may patch the Namespace objects of the namespaces it is
-  granted, the management cluster's included.
-- **Unlisted clusters are not protected.** A cluster that shares a granted namespace but is not
-  given with `-f` gets no protection from the policy.
-- **Endpoints compare as written.** A DNS name and the address it resolves to are different to the
-  policy.
+- **Only clusters given with `-f`.** The object carries `hydra.io/cluster` naming a cluster rendered
+  with `-f` in that namespace, never the management cluster, and is named that cluster or
+  `<cluster>-*`; a Cluster and its HydraCluster exactly `<cluster>`, its control plane
+  `<cluster>-cp`. Unlabelled objects (pre-hydra leftovers) and clusters render was not given are
+  refused. Adding a cluster to a namespace CI is already granted therefore needs
+  a re-render and `hydra ci init`.
+- **References stay in the cluster.** A Cluster points at exactly `<cluster>` and `<cluster>-cp`; a
+  control plane's machine template and a pool's bootstrap config and machine template name only
+  that cluster's objects, never the management cluster's. Owner references (Cluster API finds a
+  control plane's cluster by them) name only the object's own cluster, and a pool's or health
+  check's `clusterName` and `cluster.x-k8s.io/cluster-name` label are its own.
+- **No Secret but the rendered one.** Fields hydra never renders that have a controller read a
+  Secret are refused: a pool's `dataSecretName`, kubeadm `files[].contentFrom` and
+  `users[].passwdFrom`, external remediation, a ClusterClass `topology`, and an addon's registry
+  `credentials` or `tlsConfig.caSecret`. A HydraCluster names exactly the credentials Secret its
+  `hydra.yaml` gives.
+- **Only the versions hydra writes**, since the fields above sit at other paths in other versions.
+- **The control-plane address is the one `hydra.yaml` gives.** On a managed network, where the
+  provider chooses it, CI may not set one; an address already there is left alone, which also
+  admits Cluster API's copy on the Cluster. A managed network may not hold the management
+  cluster's address, since the provider chooses the endpoint from it. `init` resolves endpoints
+  that are DNS names and refuses one that resolves to the management cluster's address.
+- **Namespaces are applied, not changed.** CI may not change a Namespace's labels, annotations,
+  finalizers, owners or spec, so it cannot relax pod security admission there.
+
+What it still does not cover:
+
+- **Clusters CI deploys are CI's.** Two listed clusters whose names prefix each other (`edge`,
+  `edge-gpu`) can reach each other's objects. Both are CI-administered, by design.
+- **DNS is trusted after `init`.** The policy compares endpoints as written; repointing a name
+  later is the DNS operator's to guard.
+- **An address already set is trusted**, whoever set it before the policy.
+- **Machines are CI's to shape.** A machine template's networks and image URL are its own: CI can
+  put a node it roots on any bridge the hypervisor offers, the management cluster's network
+  included, or have the image fetched from an address it chooses.
 
 `render` grants the management cluster's namespace only when that cluster is among `-f`, which
 `init` requires, since plan needs it. A repository that does not plan the management cluster can
-give it a namespace of its own and leave it out of `-f`. CI then holds no rights in that
-namespace, which closes the first two gaps there.
+give it a namespace of its own and leave it out of `-f`. CI then holds no rights in that namespace.
 
 ## Upgrade Kubernetes
 
