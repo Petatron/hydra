@@ -53,7 +53,7 @@ func newValidateCommand() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "validate",
 		Short: "Check, read-only, that this machine and the hypervisor are ready for hydra.yaml",
-		Long: `validate checks what bootstrap and create will need, before they run:
+		Long: fmt.Sprintf(`validate checks what bootstrap and create will need, before they run:
 
   - a container runtime kind can use;
   - the hypervisor's libvirt TLS listener (16514) is reachable, and its
@@ -68,8 +68,20 @@ Reachability is judged from where Cluster API's controllers run: inside the
 bootstrap kind cluster's node when it exists, else from this machine. An
 address only this machine can reach, such as its loopback, fails.
 
+A recently freed endpoint address can still have a stale neighbour (ARP)
+entry, and the network only reports it free once that entry has failed. So
+the endpoint is probed on 6443 and 22 at once, first for up to %[1]s, then, if
+both were silent, once more for up to %[2]s.
+
+How long it can take: each probe gives up after %[2]s, except the endpoint's
+(%[3]s at most, as above). Those waits add up to at most %[4]s, when nothing
+answers anywhere. With --hypervisor-credentials, connecting to libvirt gives up
+after %[5]s, and each libvirt call after %[6]s if the daemon stops answering.
+
 Each check prints PASS, WARN or FAIL with what to do about it. The command
 exits non-zero if any check fails. It writes nothing anywhere.`,
+			secs(validate.EndpointFirstWindow), secs(validate.ProbeTimeout), secs(validate.EndpointWorstCase),
+			secs(validate.MaxProbeWait), secs(validate.LibvirtDialTimeout), secs(validate.LibvirtCallTimeout)),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := config.Load(file)
@@ -126,3 +138,6 @@ func printResults(w io.Writer, rs []validate.Result) error {
 	_, err := fmt.Fprintln(w, strings.Join(parts, ", "))
 	return err
 }
+
+// secs prints a whole-second duration as help text does: "5 s".
+func secs(d time.Duration) string { return fmt.Sprintf("%d s", int(d/time.Second)) }

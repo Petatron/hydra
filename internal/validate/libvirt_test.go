@@ -54,11 +54,11 @@ func TestHostProberAgainstRealSockets(t *testing.T) {
 	_, ps, _ := net.SplitHostPort(l.Addr().String())
 	port, _ := strconv.Atoi(ps)
 	ctx := context.Background()
-	if o, err := HostProber().TCP(ctx, "127.0.0.1", port); o != Open || err != nil {
+	if o, err := HostProber().TCP(ctx, "127.0.0.1", port, probeTimeout); o != Open || err != nil {
 		t.Errorf("listening: %v %v", o, err)
 	}
 	_ = l.Close()
-	if o, err := HostProber().TCP(ctx, "127.0.0.1", port); o != Refused || err != nil {
+	if o, err := HostProber().TCP(ctx, "127.0.0.1", port, probeTimeout); o != Refused || err != nil {
 		t.Errorf("closed: %v %v", o, err)
 	}
 }
