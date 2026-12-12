@@ -22,6 +22,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -91,7 +92,8 @@ type Prober interface {
 	// OnThisHost is true when the probes run from this machine rather than
 	// from inside a container, so this machine's loopback looks reachable.
 	OnThisHost() bool
-	TCP(ctx context.Context, host string, port int) (Outcome, error)
+	// TCP attempts one connect, giving up after timeout.
+	TCP(ctx context.Context, host string, port int, timeout time.Duration) (Outcome, error)
 }
 
 // ErrNotFound is what a Hypervisor returns for a missing pool, volume,
@@ -333,7 +335,7 @@ func checkReach(ctx context.Context, p Prober, check, host string, port int, fix
 			Detail: target + " is this machine's loopback; the bootstrap cluster's controllers run in a container and cannot reach it",
 			Fix:    "use an address of the hypervisor that a container can route to"}
 	}
-	o, err := p.TCP(ctx, host, port)
+	o, err := p.TCP(ctx, host, port, probeTimeout)
 	if err != nil {
 		return Result{Check: check, Status: Fail, Detail: fmt.Sprintf("probing %s from %s: %v", target, p.Where(), err), Fix: fix}
 	}
@@ -346,7 +348,7 @@ func checkReach(ctx context.Context, p Prober, check, host string, port int, fix
 func checkPlaintext(ctx context.Context, p Prober, host string) Result {
 	const check = "plaintext libvirt closed"
 	target := fmt.Sprintf("%s:%d", host, libvirtTCPPort)
-	o, err := p.TCP(ctx, host, libvirtTCPPort)
+	o, err := p.TCP(ctx, host, libvirtTCPPort, probeTimeout)
 	switch {
 	case err != nil:
 		return Result{Check: check, Status: Warn, Detail: fmt.Sprintf("%s was not observed from %s (%v)", target, p.Where(), err),
@@ -544,14 +546,16 @@ type endpointProbe struct {
 	port    int
 }
 
-// probeEndpoint probes the endpoint's API port, then SSH, stopping at the
-// first decisive outcome: anything but silence.
+// probeEndpoint probes the endpoint's API port and SSH at once, in two
+// attempts: the first long enough to outlast a stale neighbour entry
+// (endpointFirstWindow), and, only if both ports were silent, a second that
+// resolves the address afresh (PET-86). The worst case is endpointWorstCase.
 func probeEndpoint(ctx context.Context, p Prober, host string) (endpointProbe, error) {
 	ep := endpointProbe{host: host, outcome: NoAnswer}
-	for _, port := range []int{apiServerPort, sshPort} {
-		o, err := p.TCP(ctx, host, port)
+	for _, window := range []time.Duration{endpointFirstWindow, probeTimeout} {
+		o, port, err := probeFirstDecisive(ctx, p, host, window, apiServerPort, sshPort)
 		if err != nil {
-			return ep, fmt.Errorf("probing %s:%d from %s: %w", host, port, p.Where(), err)
+			return ep, err
 		}
 		if o != NoAnswer {
 			ep.outcome, ep.port = o, port
@@ -559,6 +563,74 @@ func probeEndpoint(ctx context.Context, p Prober, host string) (endpointProbe, e
 		}
 	}
 	return ep, nil
+}
+
+// endpointWorstCase is how long probeEndpoint can take: both attempts, each
+// probing its ports at once.
+const endpointWorstCase = endpointFirstWindow + probeTimeout
+
+// Bounds on how long Run waits on the network, for the command's help.
+const (
+	// ProbeTimeout is how long any probe but the endpoint's waits.
+	ProbeTimeout = probeTimeout
+	// EndpointFirstWindow and EndpointWorstCase bound the endpoint's probe.
+	EndpointFirstWindow = endpointFirstWindow
+	EndpointWorstCase   = endpointWorstCase
+	// MaxProbeWait is the most Run's probes wait in all, when nothing
+	// answers: the hypervisor's TLS and plaintext ports, the managed
+	// network's gateway, the endpoint, and the hypervisor's bridge address
+	// on two ports when the endpoint stayed silent.
+	MaxProbeWait = 5*probeTimeout + endpointWorstCase
+	// LibvirtDialTimeout and LibvirtCallTimeout bound the libvirt connection.
+	LibvirtDialTimeout = dialTimeout
+	LibvirtCallTimeout = rpcTimeout
+)
+
+// probeFirstDecisive probes host's ports concurrently, each for at most
+// window, and returns the outcome of the first port, in the order given,
+// that saw anything but silence, or NoAnswer. It returns as soon as the
+// order allows: a decisive answer on the first port does not wait for the
+// others, whose probes are cancelled. An error is returned when the order reaches a port whose probe
+// failed to observe anything.
+func probeFirstDecisive(ctx context.Context, p Prober, host string, window time.Duration, ports ...int) (Outcome, int, error) {
+	// On return the probes still running are cancelled and waited for, so
+	// none outlives the call. Both probers stop on cancellation.
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		o   Outcome
+		err error
+	}
+	results := make([]*result, len(ports))
+	type arrival struct {
+		i int
+		result
+	}
+	ch := make(chan arrival, len(ports)) // buffered: a probe never blocks once we return
+	for i, port := range ports {
+		wg.Go(func() {
+			o, err := p.TCP(ctx, host, port, window)
+			ch <- arrival{i, result{o, err}}
+		})
+	}
+	for range ports {
+		a := <-ch
+		results[a.i] = &a.result
+		for i, r := range results {
+			if r == nil {
+				break // an earlier port is still being probed
+			}
+			if r.err != nil {
+				return 0, 0, fmt.Errorf("probing %s:%d from %s: %w", host, ports[i], p.Where(), r.err)
+			}
+			if r.o != NoAnswer {
+				return r.o, ports[i], nil
+			}
+		}
+	}
+	return NoAnswer, 0, nil
 }
 
 // checkEndpoint checks the control-plane endpoint is free and that the
@@ -625,7 +697,7 @@ func nonEmpty(r Result) []Result {
 func answers(ctx context.Context, p Prober, host string, ports ...int) (bool, []Outcome, error) {
 	var seen []Outcome
 	for _, port := range ports {
-		o, err := p.TCP(ctx, host, port)
+		o, err := p.TCP(ctx, host, port, probeTimeout)
 		if err != nil {
 			return false, seen, fmt.Errorf("probing %s:%d from %s: %w", host, port, p.Where(), err)
 		}
@@ -736,7 +808,7 @@ func checkManagedReach(ctx context.Context, p Prober, hv Hypervisor, mn *config.
 	case err != nil:
 		return Result{Check: check, Status: Fail, Detail: err.Error()}
 	}
-	o, err := p.TCP(ctx, gw, dnsPort)
+	o, err := p.TCP(ctx, gw, dnsPort, probeTimeout)
 	if err != nil {
 		return Result{Check: check, Status: Fail, Detail: fmt.Sprintf("probing %s:%d from %s: %v", gw, dnsPort, p.Where(), err), Fix: fix}
 	}

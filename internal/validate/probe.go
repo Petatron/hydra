@@ -18,10 +18,24 @@ import (
 	kindexec "sigs.k8s.io/kind/pkg/exec"
 )
 
-// probeTimeout bounds every connect attempt. It outlasts Linux's ARP
-// resolution (three probes a second apart), so a free address on a network
-// the probe reaches is reported as no host there rather than as silence.
+// probeTimeout bounds a connect attempt. It outlasts Linux's ARP resolution
+// (mcast_solicit 3 probes, retrans_time 1 s apart), so a free address on a
+// network the probe reaches is reported as no host there rather than as
+// silence.
 const probeTimeout = 5 * time.Second
+
+// endpointFirstWindow bounds the endpoint's first attempt (PET-86). An
+// address freed recently can still have a stale neighbour entry: the kernel
+// sends to the old MAC, waits delay_first_probe_time (5 s), then sends
+// ucast_solicit 3 unicast probes retrans_time 1 s apart before the entry
+// fails, about 8 s in. The SYNs sent meanwhile went straight out, so nothing
+// is queued to report the failure, and the connect itself only fails when a
+// later SYN retransmit resolves afresh: about 14 s measured on kernel 7.0,
+// later on kernels without linear SYN timeouts. So the endpoint is not given
+// one long window. Its first attempt outlasts the stale entry; if it saw
+// silence, a second attempt (probeTimeout) resolves afresh and gets the
+// network's answer.
+const endpointFirstWindow = 9 * time.Second
 
 // hostVantage probes from this machine.
 type hostVantage struct{}
@@ -36,8 +50,8 @@ func (hostVantage) Where() string { return thisMachine }
 
 func (hostVantage) OnThisHost() bool { return true }
 
-func (hostVantage) TCP(ctx context.Context, host string, port int) (Outcome, error) {
-	d := net.Dialer{Timeout: probeTimeout}
+func (hostVantage) TCP(ctx context.Context, host string, port int, timeout time.Duration) (Outcome, error) {
+	d := net.Dialer{Timeout: timeout}
 	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err == nil {
 		_ = conn.Close()
@@ -112,8 +126,8 @@ func (k *kindVantage) Where() string { return "the bootstrap cluster's node (" +
 
 // TCP connects with bash's /dev/tcp. The host and port are passed as
 // arguments, never spliced into the script.
-func (k *kindVantage) TCP(ctx context.Context, host string, port int) (Outcome, error) {
-	secs := strconv.Itoa(int(probeTimeout / time.Second))
+func (k *kindVantage) TCP(ctx context.Context, host string, port int, timeout time.Duration) (Outcome, error) {
+	secs := strconv.Itoa(int((timeout + time.Second - 1) / time.Second))
 	stderr, exit, err := k.run(ctx, "timeout", secs, "bash", "-c", `exec 3<>"/dev/tcp/$0/$1"`, host, strconv.Itoa(port))
 	if err == nil {
 		return Open, nil

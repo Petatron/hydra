@@ -26,7 +26,7 @@ type silentProber struct{}
 
 func (silentProber) Where() string    { return "this machine" }
 func (silentProber) OnThisHost() bool { return true }
-func (silentProber) TCP(_ context.Context, _ string, port int) (validate.Outcome, error) {
+func (silentProber) TCP(_ context.Context, _ string, port int, _ time.Duration) (validate.Outcome, error) {
 	switch port {
 	case 16514:
 		return validate.Open, nil
