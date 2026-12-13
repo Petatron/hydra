@@ -23,7 +23,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 |---|---|---|
 | `hydra cluster render` | PET-78 | implemented |
 | `hydra validate` | PET-79 | implemented |
-| `validate` outlasts a stale neighbour entry on the endpoint (6443 and 22 at once: 9 s, then a fresh 5 s attempt; worst case in `--help`) | PET-86 | implemented; stale-entry timing measured in a container (kernel 7.0), hardware proof pending |
+| `validate` outlasts a stale neighbour entry on the endpoint (6443 and 22 at once: 9 s, then a fresh 5 s attempt; worst case in `--help`) | PET-86 | implemented; proven on hardware (hypervisor, kernel 7.0: an address freed with its entry STALE is PASS "no host" in 12.1 s, where v0.14.0 WARNs) |
 | `hydra bootstrap` / `bootstrap delete` / `bootstrap kubeconfig` | PET-81 | implemented |
 | `hydra cluster create` / `plan` / `status` / `delete` | PET-82 | implemented |
 | `hydra cluster pivot` / `create --self-hosted` | PET-83 | implemented |
