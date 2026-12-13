@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -43,7 +44,7 @@ func TestEndpointProbeHasItsOwnWindow(t *testing.T) {
 }
 
 // seqProber answers each host:port from a list, one entry per probe, the
-// last repeating; it records when each probe started.
+// last repeating; it counts the probes of each host:port.
 type seqProber struct {
 	mu    sync.Mutex
 	seq   map[string][]Outcome
@@ -107,10 +108,7 @@ func TestEndpointProbeAttempts(t *testing.T) {
 			if err != nil || ep.outcome != tc.want || ep.port != tc.wantPort {
 				t.Fatalf("got %+v, %v; want %v on %d", ep, err, tc.want, tc.wantPort)
 			}
-			p.mu.Lock() // SSH's probe may still be running: probeEndpoint does not wait for it
-			got := p.asked["h:6443"]
-			p.mu.Unlock()
-			if got != tc.attempts {
+			if got := p.asked["h:6443"]; got != tc.attempts {
 				t.Errorf("API port probed %d times, want %d", got, tc.attempts)
 			}
 		})
@@ -118,8 +116,10 @@ func TestEndpointProbeAttempts(t *testing.T) {
 }
 
 // gatedProber answers each port when told to, or blocks until cancelled.
+// returned counts the probes that have returned.
 type gatedProber struct {
-	answer map[int]chan probeAnswer
+	answer   map[int]chan probeAnswer
+	returned atomic.Int32
 }
 
 type probeAnswer struct {
@@ -130,6 +130,7 @@ type probeAnswer struct {
 func (g *gatedProber) Where() string    { return "the node" }
 func (g *gatedProber) OnThisHost() bool { return false }
 func (g *gatedProber) TCP(ctx context.Context, _ string, port int, _ time.Duration) (Outcome, error) {
+	defer g.returned.Add(1)
 	select {
 	case a := <-g.answer[port]:
 		return a.o, a.err
@@ -151,6 +152,10 @@ func TestEndpointPortsAreProbedAtOnce(t *testing.T) {
 		o, port, err := probeFirstDecisive(ctx, g, "h", time.Second, apiServerPort, sshPort)
 		if err != nil || o != Open || port != apiServerPort {
 			t.Fatalf("got %v %d %v", o, port, err)
+		}
+		// SSH's probe was cancelled and waited for: none outlives the call.
+		if n := g.returned.Load(); n != 2 {
+			t.Errorf("%d of 2 probes had returned when probeFirstDecisive did", n)
 		}
 	})
 	t.Run("API answer wins over an earlier SSH one", func(t *testing.T) {
@@ -192,6 +197,8 @@ func TestKindVantageTakesTheWindow(t *testing.T) {
 		probeTimeout:            "5",
 		endpointFirstWindow:     "9",
 		1500 * time.Millisecond: "2",
+		0:                       "1", // timeout(1) would take 0 as no limit
+		-time.Second:            "1",
 	} {
 		var args []string
 		k := &kindVantage{cluster: "k", run: func(_ context.Context, a ...string) (string, int, error) {
@@ -231,5 +238,20 @@ func TestMaxProbeWaitIsTheSilentRun(t *testing.T) {
 	}
 	if EndpointWorstCase != 14*time.Second || MaxProbeWait != 39*time.Second {
 		t.Errorf("bounds moved (endpoint %v, all %v): check the help reads right", EndpointWorstCase, MaxProbeWait)
+	}
+}
+
+// The caller's own deadline is an error, not silence: as NoAnswer it could
+// pass a taken address as free on a reachable network.
+func TestHostProbeReportsTheCallersDeadline(t *testing.T) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	// TEST-NET-1: never dialled successfully, and the deadline has passed.
+	o, err := HostProber().TCP(ctx, "192.0.2.1", 6443, probeTimeout)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, %v; want context.DeadlineExceeded", o, err)
+	}
+	if _, err := probeEndpoint(ctx, HostProber(), "192.0.2.1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("probeEndpoint: got %v; want context.DeadlineExceeded", err)
 	}
 }

@@ -57,6 +57,12 @@ func (hostVantage) TCP(ctx context.Context, host string, port int, timeout time.
 		_ = conn.Close()
 		return Open, nil
 	}
+	// The caller's own deadline or cancellation is not an observation of
+	// the address: reported as silence, it could pass a taken address as
+	// free. Only the dialer's timeout, under a live ctx, is silence.
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 	return classify(err)
 }
 
@@ -127,7 +133,9 @@ func (k *kindVantage) Where() string { return "the bootstrap cluster's node (" +
 // TCP connects with bash's /dev/tcp. The host and port are passed as
 // arguments, never spliced into the script.
 func (k *kindVantage) TCP(ctx context.Context, host string, port int, timeout time.Duration) (Outcome, error) {
-	secs := strconv.Itoa(int((timeout + time.Second - 1) / time.Second))
+	// Whole seconds, rounded up and at least one: timeout(1) treats 0 as no
+	// limit at all.
+	secs := strconv.Itoa(max(1, int((timeout+time.Second-1)/time.Second)))
 	stderr, exit, err := k.run(ctx, "timeout", secs, "bash", "-c", `exec 3<>"/dev/tcp/$0/$1"`, host, strconv.Itoa(port))
 	if err == nil {
 		return Open, nil
