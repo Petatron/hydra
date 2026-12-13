@@ -13,6 +13,7 @@ import (
 	"math"
 	"math/big"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,14 +30,24 @@ var now = time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
 type fakeProber struct {
 	where string
 	table map[string]Outcome
+	mu    sync.Mutex // the endpoint's ports are probed concurrently
 	asked []string
+	// windows records each probe's timeout, keyed "host:port", in the order
+	// asked.
+	windows map[string][]time.Duration
 }
 
 func (f *fakeProber) Where() string    { return f.where }
 func (f *fakeProber) OnThisHost() bool { return f.where == thisMachine }
-func (f *fakeProber) TCP(_ context.Context, host string, port int) (Outcome, error) {
+func (f *fakeProber) TCP(_ context.Context, host string, port int, timeout time.Duration) (Outcome, error) {
 	k := fmt.Sprintf("%s:%d", host, port)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.asked = append(f.asked, k)
+	if f.windows == nil {
+		f.windows = map[string][]time.Duration{}
+	}
+	f.windows[k] = append(f.windows[k], timeout)
 	if o, ok := f.table[k]; ok {
 		return o, nil
 	}
@@ -402,7 +413,7 @@ func TestKindVantageClassifies(t *testing.T) {
 			args = a
 			return tc.stderr, tc.exit, tc.err
 		}}
-		o, err := k.TCP(context.Background(), "10.0.0.1", 22)
+		o, err := k.TCP(context.Background(), "10.0.0.1", 22, probeTimeout)
 		if (err != nil) != tc.bad || (!tc.bad && o != tc.want) {
 			t.Errorf("%q exit %d: got %v %v", tc.stderr, tc.exit, o, err)
 		}
@@ -507,11 +518,11 @@ type errProber struct {
 	failHost string
 }
 
-func (e *errProber) TCP(ctx context.Context, host string, port int) (Outcome, error) {
+func (e *errProber) TCP(ctx context.Context, host string, port int, timeout time.Duration) (Outcome, error) {
 	if host == e.failHost {
 		return 0, errors.New("lookup " + host + ": no such host")
 	}
-	return e.fakeProber.TCP(ctx, host, port)
+	return e.fakeProber.TCP(ctx, host, port, timeout)
 }
 
 func TestDiskNeededSaturates(t *testing.T) {

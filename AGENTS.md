@@ -23,6 +23,7 @@ Commands, in delivery order (Linear project *Hydra — Reliability & Productizat
 |---|---|---|
 | `hydra cluster render` | PET-78 | implemented |
 | `hydra validate` | PET-79 | implemented |
+| `validate` outlasts a stale neighbour entry on the endpoint (6443 and 22 at once: 9 s, then a fresh 5 s attempt; worst case in `--help`) | PET-86 | implemented; stale-entry timing measured in a container (kernel 7.0), hardware proof pending |
 | `hydra bootstrap` / `bootstrap delete` / `bootstrap kubeconfig` | PET-81 | implemented |
 | `hydra cluster create` / `plan` / `status` / `delete` | PET-82 | implemented |
 | `hydra cluster pivot` / `create --self-hosted` | PET-83 | implemented |
@@ -112,7 +113,7 @@ CI and release binaries build with the latest patch, not the bare `go 1.26.0` fl
 govulncheck finds 30 reachable standard-library vulnerabilities. Bump the patch when govulncheck
 reports a standard-library fix. A locally installed Go that is newer than the pin (1.27) wins over
 the `toolchain` line, and golangci-lint's typecheck currently breaks on 1.27; run
-`GOTOOLCHAIN=go1.26.11 make lint` (the pinned version, never an older patch) until it is fixed.
+`GOTOOLCHAIN=go1.26.12 make lint` (the pinned version, never an older patch) until it is fixed.
 
 ## Releasing — bump `VERSION`, never push a tag (PET-92)
 

@@ -26,7 +26,7 @@ type silentProber struct{}
 
 func (silentProber) Where() string    { return "this machine" }
 func (silentProber) OnThisHost() bool { return true }
-func (silentProber) TCP(_ context.Context, _ string, port int) (validate.Outcome, error) {
+func (silentProber) TCP(_ context.Context, _ string, port int, _ time.Duration) (validate.Outcome, error) {
 	switch port {
 	case 16514:
 		return validate.Open, nil
@@ -227,5 +227,27 @@ func TestCluDefaultValidateDeps(t *testing.T) {
 	d := validateDeps("c")
 	if d.Runtime == nil || d.Connect == nil || d.Host == nil || d.Kind == nil || d.Now == nil {
 		t.Errorf("every real dependency must be wired: %+v", d)
+	}
+}
+
+// The help states validate's worst-case waits, an acceptance criterion of
+// PET-86, rendered from the same constants the probes use.
+func TestValidateHelpStatesTheWorstCase(t *testing.T) {
+	long := newValidateCommand().Long
+	for _, want := range []string{
+		"first for up to 9 s, then",
+		"once more for up to 5 s",
+		"each probe gives up after 5 s",
+		"(14 s at most, as above)",
+		"add up to at most 39 s",
+		"gives up\nafter 10 s",
+		"each libvirt call after 15 s",
+	} {
+		if !strings.Contains(long, want) {
+			t.Errorf("validate --help lacks %q", want)
+		}
+	}
+	if strings.Contains(long, "%!") || strings.Contains(long, "%[") {
+		t.Errorf("validate --help has a formatting artifact:\n%s", long)
 	}
 }

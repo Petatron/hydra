@@ -105,7 +105,7 @@ func TestKindVantageHonoursCancellation(t *testing.T) {
 		cancel()
 		return "bash: connect: Connection refused\n", -1, errors.New("signal: killed")
 	}}
-	o, err := k.TCP(ctx, "10.0.0.1", 22)
+	o, err := k.TCP(ctx, "10.0.0.1", 22, probeTimeout)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("got %v, %v; want context.Canceled", o, err)
 	}
