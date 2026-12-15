@@ -117,7 +117,12 @@ func (g *guard) admit(t *testing.T, r request) string {
 	}
 	gvr := schema.GroupVersionResource{Group: gvk.Group, Version: gvk.Version, Resource: strings.ToLower(gvk.Kind) + "s"}
 	attr := admission.NewAttributesRecord(obj, old, gvk, u.GetNamespace(), u.GetName(), gvr, "", r.op, nil, r.dryRun, &user.DefaultInfo{Name: r.user})
-	va := &admission.VersionedAttributes{Attributes: attr, VersionedKind: gvk, VersionedObject: obj, VersionedOldObject: old}
+	va := &admission.VersionedAttributes{
+		Attributes:         attr,
+		VersionedKind:      gvk,
+		VersionedObject:    admission.NewLazyObject(obj),
+		VersionedOldObject: admission.NewLazyObject(old),
+	}
 	res := g.v.Validate(context.Background(), gvr, va, nil, nil, celconfig.RuntimeCELCostBudget, nil)
 	var denied []string
 	for _, d := range res.Decisions {
